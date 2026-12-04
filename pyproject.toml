@@ -52,8 +52,9 @@ keywords = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/chooong-group/chooong.datasift"
+Homepage = "https://gener-aid.com/datasift"
 Documentation = "https://datasift.chooong.com"
+"Online Tool" = "https://gener-aid.com/datasift/tool"
 Repository = "https://github.com/chooong-group/chooong.datasift"
 Issues = "https://github.com/chooong-group/chooong.datasift/issues"
 Changelog = "https://github.com/chooong-group/chooong.datasift/blob/main/CHANGELOG.md"
