@@ -5,6 +5,9 @@ a JSON mask, including tables beside or below one another and headers outside A1
 Rust reads rows and writes exports; Python validates masks and exposes typed results.
 No database or external service is required.
 
+[Try Online](https://gener-aid.com/datasift/tool){ .md-button .md-button--primary }
+[Product Website](https://gener-aid.com/datasift){ .md-button }
+
 Start with [installation](installation.md) and the [quickstart](quickstart.md).
 Then choose a guide for [Excel](guides/excel.md), [CSV](guides/csv.md),
 [complex layouts](guides/complex-layouts.md), [validation](guides/validation.md)

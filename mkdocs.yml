@@ -45,6 +45,7 @@ plugins:
 extra_css:
   - stylesheets/chooong.css
 markdown_extensions:
+  - attr_list
   - tables
   - pymdownx.highlight:
       anchor_linenums: true
@@ -60,6 +61,8 @@ validation:
     unrecognized_links: warn
 nav:
   - Overview: index.md
+  - Product Website: https://gener-aid.com/datasift
+  - Try Online: https://gener-aid.com/datasift/tool
   - Installation: installation.md
   - Quickstart: quickstart.md
   - Concepts:
