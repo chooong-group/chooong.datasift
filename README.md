@@ -5,7 +5,7 @@
 [![Python versions][python-badge]][installation]
 [![License: Apache-2.0][license-badge]][license]
 
-[Documentation](https://datasift.chooong.com) · [Product Website](https://gener-aid.com/datasift) · [Try Online](https://gener-aid.com/datasift) · [PyPI](https://pypi.org/project/chooong.datasift/)
+[Documentation](https://datasift.chooong.com) · [Product Website](https://gener-aid.com/datasift) · [Try Online](https://gener-aid.com/datasift/tool) · [PyPI](https://pypi.org/project/chooong.datasift/)
 
 [ci-badge]: https://github.com/chooong-group/chooong.datasift/actions/workflows/ci.yml/badge.svg
 [ci]: https://github.com/chooong-group/chooong.datasift/actions/workflows/ci.yml
