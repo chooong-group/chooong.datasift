@@ -17,12 +17,14 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.30.1", features = ["abi3-py312"] }
 quick-xml = "0.42.0"
-zip = { version = "9.1", default-features = false, features = ["deflate"] }
+# The bounded central-directory preflight uses zip's version-specific lazy API.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order", "arbitrary_precision"] }
 regex = "1.12"
 # Native format adapters and exact values; no Python processing dependencies.
-csv = "1.4"
+# Reuse csv's lexer directly to enforce limits before record allocation.
+csv-core = "0.1.13"
 encoding_rs = "0.8"
 rust_decimal = { version = "1.39", default-features = false, features = ["std", "serde-with-str"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }

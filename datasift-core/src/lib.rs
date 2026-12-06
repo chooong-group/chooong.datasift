@@ -1,9 +1,12 @@
 //! Rust/PyO3 bridge: the worker never constructs Python objects for rejected rows.
+mod bounded;
+mod csv_input;
 mod discovery;
 mod encoding;
 mod engine;
 mod filter;
 mod input;
+mod inspection;
 mod output;
 mod recovery;
 mod rules;
@@ -430,6 +433,8 @@ fn expand_inputs(paths: Vec<String>) -> PyResult<Vec<String>> {
 
 #[pymodule]
 fn rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(inspection::inspect_file, module)?)?;
+    module.add_function(wrap_pyfunction!(inspection::read_preview, module)?)?;
     module.add_class::<BatchIterator>()?;
     module.add_function(wrap_pyfunction!(expand_inputs, module)?)?;
     module.add_class::<EventIterator>()?;
