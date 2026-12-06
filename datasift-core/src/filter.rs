@@ -63,6 +63,18 @@ impl Default for CsvConfig {
     }
 }
 
+impl CsvConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.delimiter.len() != 1 || self.quote.len() != 1 || self.delimiter == self.quote {
+            return Err("CSV delimiter/quote must be different ASCII characters".into());
+        }
+        if encoding_rs::Encoding::for_label(self.encoding.as_bytes()).is_none() {
+            return Err("Unknown CSV encoding".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnBinding {
@@ -225,15 +237,7 @@ impl Config {
                 }
             }
         }
-        if spec.csv.delimiter.len() != 1
-            || spec.csv.quote.len() != 1
-            || spec.csv.delimiter == spec.csv.quote
-        {
-            return Err("CSV delimiter/quote must be different ASCII characters".into());
-        }
-        if encoding_rs::Encoding::for_label(spec.csv.encoding.as_bytes()).is_none() {
-            return Err("Unknown CSV encoding".into());
-        }
+        spec.csv.validate()?;
         spec.required_columns = if spec.rules.header.anchors.is_empty() {
             spec.rules
                 .predicate

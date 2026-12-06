@@ -1,8 +1,11 @@
 //! Bounded-memory XLSX reader. Worksheet XML is parsed while it is decompressed.
 //! Only the shared-string table and workbook metadata are materialized.
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+
+use crate::bounded::XmlReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -18,7 +21,7 @@ use crate::Message;
 
 const MAX_XML_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SHARED_STRINGS_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_CELL_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CELL_TEXT_BYTES: usize = crate::bounded::MAX_CELL_BYTES;
 const MAX_COLS: usize = 16_384;
 const MAX_ROWS: u32 = 1_048_576;
 
@@ -45,18 +48,47 @@ fn xml_tag(name: &str) -> &str {
 }
 
 fn attribute(element: &BytesStart<'_>, wanted: &str) -> Result<Option<String>, String> {
+    let mut found = None;
     for item in element.attributes() {
         let item = item.map_err(|e| format!("Invalid XML attribute: {e}"))?;
         if item.key.as_ref() == wanted {
-            // Preserve attribute whitespace while resolving references, as before 0.42.
-            return Ok(Some(
+            found = Some(
                 quick_xml::escape::unescape(&item.value)
                     .map_err(|e| format!("Invalid XML attribute value: {e}"))?
                     .into_owned(),
-            ));
+            );
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// Enforce one expected document root, including empty documents and trailing roots.
+fn validate_root(
+    event: &Event<'_>,
+    depth: usize,
+    seen: &mut bool,
+    expected: &str,
+) -> Result<(), String> {
+    let root = match event {
+        Event::Start(e) if depth == 1 => Some(e),
+        Event::Empty(e) if depth == 0 => Some(e),
+        _ => None,
+    };
+    if let Some(root) = root {
+        if *seen || xml_tag(root.name().as_ref()) != expected {
+            return Err(format!("Invalid XML root; expected {expected}"));
+        }
+        *seen = true;
+    }
+    if matches!(event, Event::Eof) && !*seen {
+        return Err(format!("Missing XML root {expected}"));
+    }
+    if let Event::Text(text) = event {
+        if depth == 0 && !text.xml10_content().trim().is_empty() {
+            return Err("Text outside XML root".into());
+        }
+    }
+    Ok(())
 }
 
 fn append_text(target: &mut String, content: &str) -> Result<(), String> {
@@ -155,16 +187,16 @@ fn safe_target(base: &str, target: &str) -> Result<String, String> {
     Ok(segments.join("/"))
 }
 
-struct WorkbookPaths {
-    worksheets: Vec<String>,
-    shared_strings: Option<String>,
-    date1904: bool,
-    names: HashMap<String, String>,
-    styles: Option<String>,
+pub(crate) struct WorkbookPaths {
+    pub worksheets: Vec<String>,
+    pub shared_strings: Option<String>,
+    pub date1904: bool,
+    pub names: HashMap<String, String>,
+    pub styles: Option<String>,
 }
 
 /// Resolve selected worksheets through OOXML relationships, preserving workbook order.
-fn workbook_paths(
+pub(crate) fn workbook_paths(
     archive: &mut ZipArchive<File>,
     sheet: Option<&str>,
 ) -> Result<WorkbookPaths, String> {
@@ -172,6 +204,7 @@ fn workbook_paths(
     let mut reader = Reader::from_reader(document.as_slice());
     let mut buf = Vec::new();
     let mut depth = 0_usize;
+    let mut seen_root = false;
     let mut relationship_ids = Vec::new();
     let mut available = Vec::new();
     let mut date1904 = false;
@@ -182,18 +215,19 @@ fn workbook_paths(
             .read_event_into(&mut buf)
             .map_err(|e| e.to_string())?;
         validate_depth(&event, &mut depth)?;
+        validate_root(&event, depth, &mut seen_root, "workbook")?;
         match event {
             Event::Start(ref e) | Event::Empty(ref e) if xml_tag(e.name().as_ref()) == "sheet" => {
-                if let Some(name) = attribute(e, "name")? {
-                    if sheet.is_none_or(|selected| name == selected) {
-                        relationship_ids
-                            .push(attribute(e, "r:id")?.ok_or("Worksheet without r:id")?);
-                    }
-                    if let Some(id) = attribute(e, "r:id")? {
-                        sheet_names.insert(id, name.clone());
-                    }
-                    available.push(name);
+                let name = attribute(e, "name")?.ok_or("Worksheet without name")?;
+                let id = attribute(e, "r:id")?.ok_or("Worksheet without r:id")?;
+                if name.is_empty() || available.contains(&name) || sheet_names.contains_key(&id) {
+                    return Err("Empty or duplicate worksheet name/relationship".into());
                 }
+                if sheet.is_none_or(|selected| name == selected) {
+                    relationship_ids.push(id.clone());
+                }
+                sheet_names.insert(id, name.clone());
+                available.push(name);
             }
             Event::Start(ref e) | Event::Empty(ref e)
                 if xml_tag(e.name().as_ref()) == "workbookPr" =>
@@ -223,6 +257,7 @@ fn workbook_paths(
     let mut reader = Reader::from_reader(document.as_slice());
     let mut buf = Vec::new();
     let mut depth = 0_usize;
+    let mut seen_root = false;
     let mut by_id = HashMap::new();
     let mut shared_strings = None;
     let mut styles = None;
@@ -232,6 +267,7 @@ fn workbook_paths(
             .read_event_into(&mut buf)
             .map_err(|e| e.to_string())?;
         validate_depth(&event, &mut depth)?;
+        validate_root(&event, depth, &mut seen_root, "Relationships")?;
         match event {
             Event::Start(ref e) | Event::Empty(ref e)
                 if xml_tag(e.name().as_ref()) == "Relationship" =>
@@ -292,7 +328,7 @@ fn workbook_paths(
     })
 }
 
-fn load_shared_strings(
+pub(crate) fn load_shared_strings(
     archive: &mut ZipArchive<File>,
     path: Option<&str>,
 ) -> Result<Vec<String>, String> {
@@ -305,9 +341,10 @@ fn load_shared_strings(
     if member.size() > MAX_SHARED_STRINGS_BYTES {
         return Err("sharedStrings.xml exceeds 512 MiB (memory limit)".into());
     }
-    let mut reader = Reader::from_reader(BufReader::new(member));
+    let mut reader = XmlReader::new(member, MAX_SHARED_STRINGS_BYTES);
     let mut buf = Vec::new();
     let mut depth = 0_usize;
+    let mut seen_root = false;
     let mut strings = Vec::new();
     let mut current = String::new();
     let mut in_si = false;
@@ -322,6 +359,7 @@ fn load_shared_strings(
             .read_event_into(&mut buf)
             .map_err(|e| format!("sharedStrings XML: {e}"))?;
         validate_depth(&event, &mut depth)?;
+        validate_root(&event, depth, &mut seen_root, "sst")?;
         match event {
             Event::Start(ref e) => match xml_tag(e.name().as_ref()) {
                 "si" => {
@@ -333,13 +371,13 @@ fn load_shared_strings(
                 _ => (),
             },
             Event::Empty(ref e) if xml_tag(e.name().as_ref()) == "si" => {
-                strings.push(String::new())
+                push_shared_string(&mut strings, String::new())?
             }
             Event::End(ref e) => match xml_tag(e.name().as_ref()) {
                 "t" => in_t = false,
                 "rPh" => in_phonetic = false,
                 "si" => {
-                    strings.push(std::mem::take(&mut current));
+                    push_shared_string(&mut strings, std::mem::take(&mut current))?;
                     in_si = false;
                 }
                 _ => (),
@@ -362,6 +400,15 @@ fn load_shared_strings(
     Ok(strings)
 }
 
+fn push_shared_string(strings: &mut Vec<String>, value: String) -> Result<(), String> {
+    // Reject before Vec::push can reserve space beyond the table's entry limit.
+    if strings.len() >= 1_048_576 {
+        return Err("Shared string table exceeds 1048576 entries".into());
+    }
+    strings.push(value);
+    Ok(())
+}
+
 fn column_from_cell_reference(reference: &str) -> Result<usize, String> {
     let bytes = reference.as_bytes();
     let letters = bytes
@@ -374,11 +421,180 @@ fn column_from_cell_reference(reference: &str) -> Result<usize, String> {
     column_index(&reference[..letters].to_ascii_uppercase())
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct Formula {
+    pub text: String,
+    pub kind: String,
+    pub reference: Option<String>,
+    pub shared_index: Option<u32>,
+}
+impl Formula {
+    fn from_element(e: &BytesStart<'_>) -> Result<Self, String> {
+        let kind = attribute(e, "t")?.unwrap_or_else(|| "normal".into());
+        if !matches!(kind.as_str(), "normal" | "shared" | "array" | "dataTable") {
+            return Err("Unsupported Excel formula type".into());
+        }
+        Ok(Self {
+            text: String::new(),
+            kind,
+            reference: attribute(e, "ref")?,
+            shared_index: attribute(e, "si")?
+                .map(|s| s.parse().map_err(|_| "Invalid shared formula index"))
+                .transpose()?,
+        })
+    }
+}
+
+/// One OOXML event parser; consumers select discovery rows or physical preview cells.
+pub(crate) trait WorksheetVisitor {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn dimension(&mut self, _reference: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    fn sheet_data(&mut self, _empty: bool) -> bool {
+        true
+    }
+    fn begin_row(&mut self, row: u32) -> Result<bool, String>;
+    fn cell(
+        &mut self,
+        row: u32,
+        col: usize,
+        cell: RawCell<'_>,
+        strings: &[String],
+    ) -> Result<(), String>;
+    fn end_row(&mut self, row: u32) -> Result<(), String>;
+    fn finish(&mut self) -> Result<(), String>;
+}
+
+struct ScanVisitor<'a, 'b> {
+    sink: &'a mut Sink<'b>,
+    row: Vec<CellValue>,
+}
+impl WorksheetVisitor for ScanVisitor<'_, '_> {
+    fn cancelled(&self) -> bool {
+        self.sink.cancelled.load(Ordering::Relaxed)
+    }
+    fn begin_row(&mut self, _row: u32) -> Result<bool, String> {
+        self.row.clear();
+        Ok(true)
+    }
+    fn cell(
+        &mut self,
+        row: u32,
+        col: usize,
+        cell: RawCell<'_>,
+        strings: &[String],
+    ) -> Result<(), String> {
+        if cell.empty {
+            if self.sink.selects_cell(row, col) {
+                put_cell(&mut self.row, col, CellValue::Empty)?;
+            }
+            return Ok(());
+        }
+        if let Some(value) = self.sink.read_cell(row, col, cell, strings)? {
+            put_cell(&mut self.row, col, value)?;
+        }
+        Ok(())
+    }
+    fn end_row(&mut self, row: u32) -> Result<(), String> {
+        self.sink.on_row(row, std::mem::take(&mut self.row))
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        self.sink.finish()?;
+        if !self.sink.has_headers()
+            && self.sink.config.sheet.is_some()
+            && !self.sink.stats.schema_errors
+        {
+            return Err("No header containing all mask columns found (Unknown column)".into());
+        }
+        Ok(())
+    }
+}
+
+/// Keep footer discovery inside a bounded tail before zip can allocate ZIP64
+/// extensible data. This wraps I/O, not ZIP parsing; zip validates all records.
+struct FooterReader<'a> {
+    input: &'a mut File,
+    minimum: u64,
+    tail_only: &'a Cell<bool>,
+}
+impl Read for FooterReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.tail_only.get() && self.input.stream_position()? < self.minimum {
+            return Err(io::Error::other("ZIP metadata footer exceeds 16 MiB limit"));
+        }
+        self.input.read(out)
+    }
+}
+impl Seek for FooterReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let position = self.input.seek(position)?;
+        if self.tail_only.get() && position < self.minimum {
+            return Err(io::Error::other("ZIP metadata footer exceeds 16 MiB limit"));
+        }
+        Ok(position)
+    }
+}
+
+/// Preflight the central directory using zip's lazy iterator before building its index.
+/// No custom ZIP parser and no extraction to disk.
+pub(crate) fn open_archive(path: &Path) -> Result<ZipArchive<File>, String> {
+    let mut input = File::open(path).map_err(|e| format!("Cannot open XLSX: {e}"))?;
+    {
+        let minimum = input
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len()
+            .saturating_sub(MAX_XML_METADATA_BYTES);
+        let tail_only = Cell::new(true);
+        let footer = FooterReader {
+            input: &mut input,
+            minimum,
+            tail_only: &tail_only,
+        };
+        let mut entries =
+            zip::unstable::read::ZipIterable::try_new(footer, zip::read::Config::default())
+                .map_err(|e| format!("Invalid XLSX/ZIP: {e}"))?
+                .enforce_header_consistency(true);
+        if entries.len() > 16_384 {
+            return Err("ZIP exceeds 16384 entries".into());
+        }
+        // The footer is validated and bounded. Local-header consistency checks
+        // may now read earlier offsets without materializing member contents.
+        tail_only.set(false);
+        let mut first = None;
+        let mut names = HashSet::new();
+        for entry in entries.files().map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let start = *first.get_or_insert(entry.central_header_start());
+            let header_bytes =
+                46 + entry.name_raw().len() + entry.comment_raw().len() + usize::from(u16::MAX); // conservative bound for central-directory extra data
+            if entry
+                .central_header_start()
+                .saturating_sub(start)
+                .saturating_add(header_bytes as u64)
+                > MAX_XML_METADATA_BYTES
+            {
+                return Err("ZIP central directory exceeds 16 MiB".into());
+            }
+            if !names.insert(entry.name_raw().to_vec()) {
+                return Err("Duplicate ZIP member".into());
+            }
+        }
+    }
+    ZipArchive::new(input).map_err(|e| format!("Invalid XLSX/ZIP: {e}"))
+}
+
 pub(crate) struct RawCell<'a> {
     pub kind: &'a str,
     pub value: &'a str,
     pub inline: &'a str,
     pub style: usize,
+    pub formula: Option<&'a Formula>,
+    pub empty: bool,
+    pub has_value: bool,
 }
 
 impl Sink<'_> {
@@ -394,6 +610,7 @@ impl Sink<'_> {
             value,
             inline,
             style,
+            ..
         } = cell;
         if self.selects_cell(row, col) {
             if matches!(kind, "n" | "")
@@ -488,6 +705,7 @@ fn load_styles(archive: &mut ZipArchive<File>, path: Option<&str>) -> Result<Vec
     let mut reader = Reader::from_reader(xml.as_slice());
     let mut buf = Vec::new();
     let mut depth = 0;
+    let mut seen_root = false;
     let mut formats = HashMap::new();
     let mut styles = Vec::new();
     let mut in_xfs = false;
@@ -496,6 +714,7 @@ fn load_styles(archive: &mut ZipArchive<File>, path: Option<&str>) -> Result<Vec
             .read_event_into(&mut buf)
             .map_err(|_| "Invalid styles.xml")?;
         validate_depth(&e, &mut depth)?;
+        validate_root(&e, depth, &mut seen_root, "styleSheet")?;
         match e {
             Event::Start(ref e) if xml_tag(e.name().as_ref()) == "cellXfs" => in_xfs = true,
             Event::End(ref e) if xml_tag(e.name().as_ref()) == "cellXfs" => in_xfs = false,
@@ -537,15 +756,17 @@ fn load_merges(archive: &mut ZipArchive<File>, worksheet: &str) -> Result<Vec<Me
     let member = archive
         .by_name(worksheet)
         .map_err(|_| "Missing worksheet")?;
-    let mut reader = Reader::from_reader(BufReader::new(member));
+    let mut reader = XmlReader::new(member, u64::MAX);
     let mut buf = Vec::new();
     let mut result = Vec::new();
     let mut depth = 0;
+    let mut seen_root = false;
     loop {
         let e = reader
             .read_event_into(&mut buf)
             .map_err(|_| "Invalid worksheet XML")?;
         validate_depth(&e, &mut depth)?;
+        validate_root(&e, depth, &mut seen_root, "worksheet")?;
         match e {
             Event::Empty(ref e) | Event::Start(ref e)
                 if xml_tag(e.name().as_ref()) == "mergeCell" =>
@@ -593,8 +814,7 @@ pub fn scan(
     rejects: bool,
     stats: &mut Statistics,
 ) -> Result<(), String> {
-    let input = File::open(path).map_err(|e| format!("Cannot open XLSX: {e}"))?;
-    let mut archive = ZipArchive::new(input).map_err(|e| format!("Invalid XLSX/ZIP: {e}"))?;
+    let mut archive = open_archive(path)?;
     let paths = workbook_paths(&mut archive, config.sheet.as_deref())?;
     let styles = load_styles(&mut archive, paths.styles.as_deref())?;
     let shared = load_shared_strings(&mut archive, paths.shared_strings.as_deref())?;
@@ -637,7 +857,16 @@ pub fn scan(
         };
         sink.merges = merges;
         sink.styles = styles.clone();
-        scan_worksheet(&mut archive, &worksheet, &shared, &mut sink)?;
+        scan_worksheet(
+            &mut archive,
+            &worksheet,
+            &shared,
+            &mut ScanVisitor {
+                sink: &mut sink,
+                row: Vec::new(),
+            },
+            u64::MAX,
+        )?;
         if !sink.has_headers() {
             sink.diagnostic("NO_SCHEMA", None)?;
         }
@@ -645,21 +874,25 @@ pub fn scan(
     Ok(())
 }
 
-fn scan_worksheet(
+pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
     archive: &mut ZipArchive<File>,
     worksheet: &str,
     shared: &[String],
-    sink: &mut Sink<'_>,
-) -> Result<(), String> {
+    sink: &mut V,
+    byte_limit: u64,
+) -> Result<u64, String> {
     let member = archive
         .by_name(worksheet)
         .map_err(|e| format!("Missing worksheet XML {worksheet:?}: {e}"))?;
-    let mut reader = Reader::from_reader(BufReader::with_capacity(128 * 1024, member));
+    let mut reader = XmlReader::new(member, byte_limit);
     let mut buf = Vec::new();
     let mut depth = 0_usize;
+    let mut seen_root = false;
 
-    let mut row = Vec::new();
+    let mut row_bytes = 0_usize;
+    let mut formula: Option<Formula> = None;
     let mut in_sheet_data = false;
+    let mut seen_sheet_data = false;
     let mut in_row = false;
     let mut in_cell = false;
     let mut in_inline = false;
@@ -668,6 +901,7 @@ fn scan_worksheet(
     let mut cell_kind = String::new();
     let mut style = 0_usize;
     let mut raw_value = String::new();
+    let mut has_value = false;
     let mut inline_value = String::new();
     let mut cell_col = 0_usize;
     let mut next_cell_col = 0_usize;
@@ -675,22 +909,33 @@ fn scan_worksheet(
     let mut last_row = 0_u32;
 
     loop {
-        if sink.cancelled.load(Ordering::Relaxed) {
-            return Ok(());
+        if sink.cancelled() {
+            return Ok(reader.buffer_position());
         }
         let event = reader.read_event_into(&mut buf).map_err(|e| {
             format!(
                 "Invalid worksheet XML (Byte {}): {e}",
-                reader.error_position()
+                reader.buffer_position()
             )
         })?;
         validate_depth(&event, &mut depth)?;
+        validate_root(&event, depth, &mut seen_root, "worksheet")?;
         match event {
             Event::Start(ref e) => match xml_tag(e.name().as_ref()) {
-                "sheetData" => in_sheet_data = true,
+                "dimension" => sink.dimension(attribute(e, "ref")?.as_deref())?,
+                "sheetData" => {
+                    if seen_sheet_data || depth != 2 {
+                        return Err("Invalid sheetData structure".into());
+                    }
+                    if !sink.sheet_data(false) {
+                        return Ok(reader.buffer_position());
+                    }
+                    seen_sheet_data = true;
+                    in_sheet_data = true;
+                }
                 "row" if in_sheet_data => {
-                    if in_row {
-                        return Err("Nested <row> elements".into());
+                    if in_row || depth != 3 {
+                        return Err("Invalid or nested <row> elements".into());
                     }
                     row_num = match attribute(e, "r")? {
                         Some(value) => value
@@ -701,13 +946,16 @@ fn scan_worksheet(
                     if row_num <= last_row || row_num > MAX_ROWS {
                         return Err(format!("Invalid or unsorted Excel row {row_num}"));
                     }
+                    if !sink.begin_row(row_num)? {
+                        return Ok(reader.buffer_position());
+                    }
                     in_row = true;
-                    row.clear();
+                    row_bytes = 0;
                     next_cell_col = 0;
                 }
                 "c" if in_row => {
-                    if in_cell {
-                        return Err("Nested <c> elements".into());
+                    if in_cell || depth != 4 {
+                        return Err("Invalid or nested <c> elements".into());
                     }
                     start_cell(e, row_num, next_cell_col, &mut cell_col, &mut cell_kind)?;
                     if cell_col < next_cell_col {
@@ -719,19 +967,47 @@ fn scan_worksheet(
                         .transpose()?
                         .unwrap_or(0);
                     raw_value.clear();
+                    has_value = false;
                     inline_value.clear();
+                    formula = None;
                     in_cell = true;
                     in_inline = false;
                     field = Field::None;
                 }
-                "is" if in_cell => in_inline = true,
+                "is" if in_cell => {
+                    in_inline = true;
+                    has_value = true;
+                }
                 "rPh" if in_inline => in_phonetic = true,
-                "v" if in_cell => field = Field::Value,
+                "f" if in_cell => {
+                    formula = Some(Formula::from_element(e)?);
+                    field = Field::Formula;
+                }
+                "v" if in_cell => {
+                    field = Field::Value;
+                    has_value = true;
+                }
                 "t" if in_inline && !in_phonetic => field = Field::Inline,
+                "row" | "c" => return Err("Excel row or cell outside sheetData/row".into()),
                 _ => (),
             },
             Event::Empty(ref e) => match xml_tag(e.name().as_ref()) {
+                "dimension" => sink.dimension(attribute(e, "ref")?.as_deref())?,
+                "sheetData" => {
+                    if seen_sheet_data || depth != 1 {
+                        return Err("Invalid sheetData structure".into());
+                    }
+                    seen_sheet_data = true;
+                    if !sink.sheet_data(true) {
+                        return Ok(reader.buffer_position());
+                    }
+                }
+                "f" if in_cell => formula = Some(Formula::from_element(e)?),
+                "v" | "is" if in_cell => has_value = true,
                 "row" if in_sheet_data => {
+                    if in_row || depth != 2 {
+                        return Err("Invalid or nested <row> elements".into());
+                    }
                     let number: u32 = match attribute(e, "r")? {
                         Some(value) => value.parse().map_err(|_| "Invalid Excel row number")?,
                         None => last_row.checked_add(1).ok_or("Too many Excel rows")?,
@@ -739,59 +1015,98 @@ fn scan_worksheet(
                     if number <= last_row || number > MAX_ROWS {
                         return Err("Invalid empty Excel row".into());
                     }
-                    sink.on_row(number, Vec::new())?;
+                    if !sink.begin_row(number)? {
+                        return Ok(reader.buffer_position());
+                    }
+                    sink.end_row(number)?;
                     last_row = number;
                 }
                 "c" if in_row => {
+                    if in_cell || depth != 3 {
+                        return Err("Invalid or nested Excel cell".into());
+                    }
                     start_cell(e, row_num, next_cell_col, &mut cell_col, &mut cell_kind)?;
                     if cell_col < next_cell_col {
                         return Err("Unsorted Excel cell".into());
                     }
                     next_cell_col = cell_col + 1;
-                    if sink.selects_cell(row_num, cell_col) {
-                        put_cell(&mut row, cell_col, CellValue::Empty)?;
-                    }
+                    sink.cell(
+                        row_num,
+                        cell_col,
+                        RawCell {
+                            kind: &cell_kind,
+                            value: "",
+                            inline: "",
+                            style: attribute(e, "s")?
+                                .map(|s| s.parse().map_err(|_| "Invalid cell style"))
+                                .transpose()?
+                                .unwrap_or(0),
+                            formula: None,
+                            empty: true,
+                            has_value: false,
+                        },
+                        shared,
+                    )?;
                 }
+                "row" | "c" => return Err("Excel row or cell outside sheetData/row".into()),
                 _ => (),
             },
             Event::Text(ref text) => match field {
                 Field::Value => append_text(&mut raw_value, &text.xml10_content())?,
                 Field::Inline => append_text(&mut inline_value, &text.xml10_content())?,
+                Field::Formula => append_text(
+                    &mut formula.as_mut().ok_or("Missing formula")?.text,
+                    &text.xml10_content(),
+                )?,
                 Field::None => (),
             },
             Event::CData(ref text) => match field {
                 Field::Value => append_text(&mut raw_value, &text.xml10_content())?,
                 Field::Inline => append_text(&mut inline_value, &text.xml10_content())?,
+                Field::Formula => append_text(
+                    &mut formula.as_mut().ok_or("Missing formula")?.text,
+                    &text.xml10_content(),
+                )?,
                 Field::None => (),
             },
             Event::GeneralRef(ref reference) => match field {
                 Field::Value => append_reference(&mut raw_value, reference.as_ref())?,
                 Field::Inline => append_reference(&mut inline_value, reference.as_ref())?,
+                Field::Formula => append_reference(
+                    &mut formula.as_mut().ok_or("Missing formula")?.text,
+                    reference.as_ref(),
+                )?,
                 Field::None => (),
             },
             Event::End(ref e) => match xml_tag(e.name().as_ref()) {
-                "v" | "t" => field = Field::None,
+                "v" | "t" | "f" => field = Field::None,
                 "rPh" => in_phonetic = false,
                 "is" => in_inline = false,
                 "c" if in_cell => {
-                    if let Some(value) = sink
-                        .read_cell(
-                            row_num,
-                            cell_col,
-                            RawCell {
-                                kind: &cell_kind,
-                                value: &raw_value,
-                                inline: &inline_value,
-                                style,
-                            },
-                            shared,
-                        )
-                        .map_err(|error| {
-                            format!("Excel row {row_num}, column {}: {error}", cell_col + 1)
-                        })?
-                    {
-                        put_cell(&mut row, cell_col, value)?;
+                    row_bytes = row_bytes
+                        .saturating_add(raw_value.len())
+                        .saturating_add(inline_value.len())
+                        .saturating_add(formula.as_ref().map_or(0, |f| f.text.len()));
+                    if row_bytes > 16 * 1024 * 1024 {
+                        return Err("Excel row exceeds 16 MiB of cell text".into());
                     }
+                    sink.cell(
+                        row_num,
+                        cell_col,
+                        RawCell {
+                            kind: &cell_kind,
+                            value: &raw_value,
+                            inline: &inline_value,
+                            style,
+                            formula: formula.as_ref(),
+                            empty: false,
+                            has_value,
+                        },
+                        shared,
+                    )
+                    .map_err(|error| {
+                        format!("Excel row {row_num}, column {}: {error}", cell_col + 1)
+                    })?;
                     in_cell = false;
                     field = Field::None;
                 }
@@ -799,7 +1114,7 @@ fn scan_worksheet(
                     if in_cell {
                         return Err("Unclosed Excel cell".into());
                     }
-                    sink.on_row(row_num, std::mem::take(&mut row))?;
+                    sink.end_row(row_num)?;
                     last_row = row_num;
                     in_row = false;
                 }
@@ -813,12 +1128,7 @@ fn scan_worksheet(
                     return Err("Worksheet XML is incomplete".into());
                 }
                 sink.finish()?;
-                if !sink.has_headers() && sink.config.sheet.is_some() && !sink.stats.schema_errors {
-                    return Err(
-                        "No header containing all mask columns found (Unknown column)".into(),
-                    );
-                }
-                return Ok(());
+                return Ok(reader.buffer_position());
             }
             _ => (),
         }
@@ -831,6 +1141,7 @@ enum Field {
     None,
     Value,
     Inline,
+    Formula,
 }
 
 fn start_cell(

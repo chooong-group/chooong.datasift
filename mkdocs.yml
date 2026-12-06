@@ -79,6 +79,7 @@ nav:
       - Advanced filtering: guides/advanced-filtering.md
       - Column selection: guides/column-selection.md
       - Validation: guides/validation.md
+      - File inspection and raw preview: guides/raw-preview.md
       - Table inspection and diagnostics: guides/table-inspection.md
       - Batch processing and streaming: guides/batch-processing.md
       - Exporting: guides/exporting.md

@@ -7,7 +7,6 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
-    fs::File,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -119,16 +118,7 @@ fn csv_scan(
     rejects: bool,
     stats: &mut Statistics,
 ) -> Result<(), String> {
-    let file = File::open(path).map_err(|_| "Cannot read CSV")?;
-    let encoding = encoding_rs::Encoding::for_label(config.csv.encoding.as_bytes())
-        .ok_or("Unknown CSV encoding")?;
-    let decoder = crate::encoding::StrictDecoder::new(file, encoding);
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .delimiter(config.csv.delimiter.as_bytes()[0])
-        .quote(config.csv.quote.as_bytes()[0])
-        .from_reader(decoder);
+    let mut reader = crate::csv_input::CsvReader::open(path, &config.csv, u64::MAX)?;
     let mut sink = Sink::new(
         config,
         sender,
@@ -145,17 +135,12 @@ fn csv_scan(
         return Err("CSV without headers requires explicit source bindings".into());
     }
     sink.initialize()?;
-    for (index, result) in reader.records().enumerate() {
+    let mut index = 0_u32;
+    while let Some(record) = reader.next_record()? {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let record = result.map_err(|_| "Corrupt CSV record")?;
-        if record.len() > 16384 {
-            return Err("CSV exceeds 16384 columns".into());
-        }
-        if record.iter().any(|s| s.len() > 2 * 1024 * 1024) {
-            return Err("CSV cell is too large or has invalid encoding".into());
-        }
+        index = index.checked_add(1).ok_or("Too many CSV rows")?;
         let row = record
             .iter()
             .map(|s| {
@@ -166,10 +151,7 @@ fn csv_scan(
                 }
             })
             .collect();
-        sink.on_row(
-            u32::try_from(index + 1).map_err(|_| "Too many CSV rows")?,
-            row,
-        )?;
+        sink.on_row(index, row)?;
     }
     sink.finish()?;
     if !sink.has_headers() {

@@ -121,3 +121,22 @@ The embedded newline belongs to record 2, not a new logical record. Malformed
 encoding is an error; replacement characters are not silently inserted. Completely
 blank lines are skipped by the CSV parser, so use explicit empty fields such as
 `,,,` (with comma delimiters) for Free Discovery region boundaries.
+
+## Native lexer semantics
+
+The bounded csv-core adapter retains the previous csv 1.4 reader's lexical behavior:
+records may end at EOF without a terminator; CR, LF and CRLF terminate records;
+quoted fields retain embedded CR/LF bytes; doubled quotes escape the configured
+quote; backslashes are literal. Fields are not trimmed. Entirely blank lines are
+ignored, while whitespace-only lines, quoted empty fields and delimiter-only
+records remain records. Width may vary; preview pads absent fields with `None`,
+while the existing scan pipeline represents explicit empty fields as null values.
+
+Quoting is permissive: a quote inside an unquoted field remains literal, and an
+unterminated quoted field at EOF is accepted. This matches the former reader and
+is not a strict CSV-conformance check. Encodings/delimiters are never sniffed.
+The strict decoder removes a matching leading BOM and rejects malformed/truncated
+sequences; a BOM for a different encoding does not switch the decoder. The lexer
+also removes a leading UTF-8 BOM, preserving the previous two-leading-BOM behavior.
+Embedded BOM characters are retained. Field/record/prefix limits can reject oversized
+input that the previous unbounded record buffer would attempt to allocate.

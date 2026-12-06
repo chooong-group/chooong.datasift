@@ -1,5 +1,8 @@
 # Table inspection and diagnostics
 
+For worksheet metadata or physical cells without discovery or filtering, use
+[`inspect_file` and `read_preview`](raw-preview.md).
+
 `scan_batches` exposes matched/rejected records and statistics from the actual
 scan. It is not a separate discovery-only API: exhaust the iterator to finish
 validation, filtering and schema checks. Final statistics explain each discovered

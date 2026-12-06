@@ -43,6 +43,8 @@ Pydantic is the only direct Python runtime dependency; no external service is ne
 ### Input formats
 
 - Read **XLSX, XLSM and CSV** files without loading entire worksheets into a DataFrame.
+- List ordered worksheet metadata and read bounded physical raw windows with
+  `inspect_file` and `read_preview`, independently of table discovery.
 - Process multiple files and wildcard paths in deterministic order.
 - Scan individual Excel worksheets or all worksheets in a workbook.
 - Configure CSV encodings, delimiters and quoting, including multiline fields.
@@ -123,6 +125,28 @@ CSV table discovery does not sniff delimiters or encodings.
 - Inspect discovered tables, column bindings and diagnostics.
 - Use CLI output files, stdout streaming and JSON execution reports.
 - Support CPython **3.12, 3.13 and 3.14** with a native Rust extension.
+
+## File inspection and raw preview
+
+```python
+from pathlib import Path
+from chooong.datasift import inspect_file, read_preview
+
+Path("preview.csv").write_text("ID,Amount\na,001.2300\n", encoding="utf-8")
+info = inspect_file("preview.csv")
+assert info.sheets[0].name == "csv"
+assert info.sheets[0].rows is None  # No full scan for metadata.
+preview = read_preview("preview.csv", start_row=2, row_limit=1, column_limit=2)
+assert [cell.value for cell in preview.rows[0].cells] == ["a", "001.2300"]
+```
+
+For Excel, worksheets retain workbook order and physical cell/row gaps are
+preserved. Coordinates are 1-based; numeric values retain exact decimal precision.
+`FormulaMode` selects cached values, stored formula texts or both. Declared Excel
+dimensions are unverified and separate from actual extents; unknown extents and
+continuation states remain `None`. See the
+[raw preview guide](https://github.com/chooong-group/chooong.datasift/blob/main/docs/guides/raw-preview.md)
+for models, formula behavior, errors and resource bounds.
 
 ## Example
 

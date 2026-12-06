@@ -14,8 +14,9 @@ results and final incomplete statistics.
 Whole worksheets are not materialized. Memory still includes workbook metadata,
 shared strings, active schemas and filters, the largest parsed token/record,
 current batches and queued messages. Compressed file size does not bound RAM.
-Parsers may allocate a complete token before its size is checked; streaming is
-not an absolute memory cap for hostile inputs. See [limits](../reference/limits.md).
+Streaming XML tokens and CSV field/record buffers have limits before growth;
+bounded metadata parts are parsed in memory. Streaming is not an absolute process
+memory cap for hostile inputs. See [limits](../reference/limits.md).
 
 `merged_fill` needs a streaming metadata pass before the worksheet data pass
 because merge records may follow `sheetData`. Exports also need disk space for
@@ -38,3 +39,13 @@ Matching batches flush before worksheet/schema order changes, so a batch does
 not combine different worksheet output schemas. Event batches carry per-record
 source metadata and may span such boundaries. [Python API](../api/python.md)
 defines both iterator interfaces; [errors](../reference/errors.md) defines failure timing.
+
+## Eager physical windows
+
+`read_preview` uses the same worksheet/CSV parsers with a separate physical-window
+consumer; discovery and the row-rule pipeline are bypassed. It retains only the
+requested window, then stops at row lookahead or EOF. Skipped input still consumes
+parser limits and a 256 MiB prefix budget. Shared strings are loaded once, not
+lazily by cell, and can dominate memory/startup time. `inspect_file` uses workbook
+relationships and bounded worksheet headers and does not load shared strings.
+See [raw preview](../guides/raw-preview.md) for eager lifetimes and extent semantics.

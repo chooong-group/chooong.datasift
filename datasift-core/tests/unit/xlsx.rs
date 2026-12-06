@@ -76,3 +76,52 @@ fn xml_rejects_unknown_references_and_non_utf8_declarations() {
     let declaration = quick_xml::events::BytesDecl::new("1.0", Some("UTF-16"), None);
     assert!(validate_declaration(&declaration).is_err());
 }
+
+#[test]
+fn worksheet_byte_budget_applies_before_a_distant_window() {
+    struct DistantWindow;
+    impl WorksheetVisitor for DistantWindow {
+        fn begin_row(&mut self, _row: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn cell(
+            &mut self,
+            _row: u32,
+            _col: usize,
+            _cell: RawCell<'_>,
+            _strings: &[String],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn end_row(&mut self, _row: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let directory = crate::test_support::TestDir::new();
+    let path = directory.join("budget.xlsx");
+    let document = format!("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{}</t></is></c></row></sheetData></worksheet>", "x".repeat(4096));
+    crate::test_support::write_workbook(&path, &document, "<sst/>");
+    let mut archive = open_archive(&path).unwrap();
+    let error = scan_worksheet(
+        &mut archive,
+        "xl/worksheets/offset.xml",
+        &[],
+        &mut DistantWindow,
+        1024,
+    )
+    .unwrap_err();
+    assert!(error.contains("limit"), "{error}");
+}
+
+#[test]
+fn shared_string_limit_rejects_before_reserving_more_storage() {
+    let mut strings = vec![String::new(); 1_048_576];
+    let capacity = strings.capacity();
+    let error = push_shared_string(&mut strings, "overflow".into()).unwrap_err();
+    assert!(error.contains("1048576 entries"));
+    assert_eq!(strings.len(), 1_048_576);
+    assert_eq!(strings.capacity(), capacity);
+}

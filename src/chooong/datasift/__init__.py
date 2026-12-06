@@ -1,5 +1,20 @@
 """Stream matching Excel rows using a native Rust filter."""
 
+from chooong.datasift.inspection import (
+    CellKind,
+    DimensionStatus,
+    FileFormat,
+    FileInfo,
+    FormulaKind,
+    FormulaMode,
+    Preview,
+    PreviewCell,
+    PreviewFormula,
+    PreviewRow,
+    SheetInfo,
+    inspect_file,
+    read_preview,
+)
 from chooong.datasift.models import (
     AllOf,
     AnyOf,
@@ -53,6 +68,19 @@ from chooong.datasift.reader import (
 )
 
 __all__ = [
+    "CellKind",
+    "DimensionStatus",
+    "FileFormat",
+    "FileInfo",
+    "FormulaKind",
+    "FormulaMode",
+    "Preview",
+    "PreviewCell",
+    "PreviewFormula",
+    "PreviewRow",
+    "SheetInfo",
+    "inspect_file",
+    "read_preview",
     "Money",
     "PreciseDateTime",
     "DataType",
