@@ -53,6 +53,8 @@ bounded record adapter using csv-core, the lexer previously used through csv.
 No alternate file parser, Python fallback or new Python runtime dependency is used.
 The zip dependency is pinned to the locked version because its lazy directory
 iterator is a version-specific API used to bound metadata before index allocation.
+Footer discovery first runs through a bounded seek wrapper, preventing large ZIP64
+extensible sectors from being allocated by the dependency before those checks.
 
 PyO3 releases the GIL for eager inspection/preview parsing. Native request validation
 and file/resource checks run before returning serialized typed results; Python

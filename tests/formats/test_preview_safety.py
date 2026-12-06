@@ -1,5 +1,6 @@
 """Hostile-prefix limits and streaming behavior at the public API boundary."""
 
+import struct
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -145,3 +146,45 @@ def test_record_limit_applies_to_many_small_skipped_cells(tmp_path: Path, extens
         write_book(path, Sheet("Data", worksheet('<row r="1">' + cells + "</row>")))
     with pytest.raises(ValueError, match="16 MiB"):
         read_preview(path, start_row=2, row_limit=1, column_limit=1)
+
+
+@pytest.mark.parametrize("extension_bytes", [0, 32 * 1024 * 1024])
+def test_zip64_footer_is_bounded_before_library_allocation(
+    tmp_path: Path,
+    extension_bytes: int,
+) -> None:
+    path = tmp_path / "zip64.xlsx"
+    write_book(path, Sheet("Data", worksheet()))
+    original = path.read_bytes()
+    footer = struct.unpack("<4s4H2LH", original[-22:])
+    entry_count, directory_size, directory_offset = footer[4:7]
+    zip64_offset = len(original) - 22
+    record_size = 44 + extension_bytes
+    with path.open("wb") as output:
+        output.write(original[:-22])
+        output.write(
+            struct.pack(
+                "<4sQHHIIQQQQ",
+                b"PK\x06\x06",
+                record_size,
+                45,
+                45,
+                0,
+                0,
+                entry_count,
+                entry_count,
+                directory_size,
+                directory_offset,
+            )
+        )
+        # Sparse extension: the regression must not itself allocate or write it.
+        output.seek(zip64_offset + 12 + record_size)
+        output.write(struct.pack("<4sIQI", b"PK\x06\x07", 0, zip64_offset, 1))
+        output.write(
+            struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 65535, 65535, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        )
+    if extension_bytes:
+        with pytest.raises(ValueError, match="footer.*limit"):
+            inspect_file(path)
+    else:
+        assert inspect_file(path).sheets[0].name == "Data"

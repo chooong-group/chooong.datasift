@@ -1,8 +1,9 @@
 //! Bounded-memory XLSX reader. Worksheet XML is parsed while it is decompressed.
 //! Only the shared-string table and workbook metadata are materialized.
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::bounded::XmlReader;
 use std::path::Path;
@@ -506,18 +507,57 @@ impl WorksheetVisitor for ScanVisitor<'_, '_> {
     }
 }
 
+/// Keep footer discovery inside a bounded tail before zip can allocate ZIP64
+/// extensible data. This wraps I/O, not ZIP parsing; zip validates all records.
+struct FooterReader<'a> {
+    input: &'a mut File,
+    minimum: u64,
+    tail_only: &'a Cell<bool>,
+}
+impl Read for FooterReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.tail_only.get() && self.input.stream_position()? < self.minimum {
+            return Err(io::Error::other("ZIP metadata footer exceeds 16 MiB limit"));
+        }
+        self.input.read(out)
+    }
+}
+impl Seek for FooterReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let position = self.input.seek(position)?;
+        if self.tail_only.get() && position < self.minimum {
+            return Err(io::Error::other("ZIP metadata footer exceeds 16 MiB limit"));
+        }
+        Ok(position)
+    }
+}
+
 /// Preflight the central directory using zip's lazy iterator before building its index.
 /// No custom ZIP parser and no extraction to disk.
 pub(crate) fn open_archive(path: &Path) -> Result<ZipArchive<File>, String> {
     let mut input = File::open(path).map_err(|e| format!("Cannot open XLSX: {e}"))?;
     {
+        let minimum = input
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len()
+            .saturating_sub(MAX_XML_METADATA_BYTES);
+        let tail_only = Cell::new(true);
+        let footer = FooterReader {
+            input: &mut input,
+            minimum,
+            tail_only: &tail_only,
+        };
         let mut entries =
-            zip::unstable::read::ZipIterable::try_new(&mut input, zip::read::Config::default())
+            zip::unstable::read::ZipIterable::try_new(footer, zip::read::Config::default())
                 .map_err(|e| format!("Invalid XLSX/ZIP: {e}"))?
                 .enforce_header_consistency(true);
         if entries.len() > 16_384 {
             return Err("ZIP exceeds 16384 entries".into());
         }
+        // The footer is validated and bounded. Local-header consistency checks
+        // may now read earlier offsets without materializing member contents.
+        tail_only.set(false);
         let mut first = None;
         let mut names = HashSet::new();
         for entry in entries.files().map_err(|e| e.to_string())? {

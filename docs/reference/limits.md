@@ -24,6 +24,7 @@ texts and preserve physical gaps; see [raw preview](../guides/raw-preview.md).
 | Streaming XML token | 4 MiB, enforced before token buffering |
 | CSV record / Excel row cell text | 16 MiB |
 | Shared-string entries | 1048576 |
+| ZIP metadata footer search / ZIP64 extensible data | Confined to the last 16 MiB before library allocation |
 | ZIP members | 16384; duplicate names and inconsistent headers rejected |
 | ZIP central directory | At most 16 MiB; final extra-field allowance is conservative |
 | Preview window | 100000 cells, at most 16384 columns |
