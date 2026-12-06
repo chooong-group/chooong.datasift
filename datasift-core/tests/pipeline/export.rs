@@ -525,3 +525,122 @@ fn xlsx_rows_stay_bounded_by_the_worksheet_limit_despite_u64_sink_positions() {
         assert!(!directory.join("beyond.ndjson").exists());
     }
 }
+
+#[test]
+fn failed_conversion_rejects_keep_original_values_and_source_types() {
+    let directory = TestDir::new();
+    let input = directory.join("input.csv");
+    fs::write(&input, "ID,Amount,Qty,Note\na,12,7,x\nb,13,bad,\n").unwrap();
+    // Amount converts and Note receives a default before Qty fails in the same row.
+    let mask = r#"{"sheet":null,"header":{"anchors":["ID","Amount","Qty","Note"]},
+        "types":{"Amount":{"type":"integer","convert":true},"Qty":{"type":"integer","convert":true}},
+        "defaults":{"Note":"n/a"}}"#;
+    let scan = scan_csv_after(&input, mask, 0);
+    scan.outcome.unwrap();
+    let records: Vec<_> = scan
+        .records
+        .iter()
+        .map(|r| serde_json::to_value(r).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["kind"], "matched");
+    assert_eq!(
+        records[0]["values"],
+        serde_json::json!({"ID":"a","Amount":12,"Qty":7,"Note":"x"})
+    );
+    assert_eq!(records[0]["source_types"]["Amount"], "string");
+    assert_eq!(records[1]["kind"], "rejected");
+    assert_eq!(
+        records[1]["values"],
+        serde_json::json!({"ID":"b","Amount":"13","Qty":"bad","Note":null})
+    );
+    assert_eq!(
+        records[1]["source_types"],
+        serde_json::json!({"ID":"string","Amount":"string","Qty":"string","Note":"null"})
+    );
+    assert_eq!(
+        records[1]["reasons"],
+        serde_json::json!([{"code":"CONVERSION_FAILED","column":"Qty"}])
+    );
+    assert_eq!(scan.statistics["defaults"], 1);
+    assert_eq!(scan.statistics["conversions"], 3);
+}
+
+#[test]
+fn tables_sharing_a_row_transform_it_independently() {
+    let directory = TestDir::new();
+    let input = directory.join("input.csv");
+    fs::write(&input, "A,B\n12,\n7,y\n").unwrap();
+    // `Num` and `Copy` bind the same column, so `Copy` validates the converted value.
+    let mask = r#"{"sheet":null,"sources":[
+        {"name":"typed","data_start_row":2,
+         "columns":[{"name":"Num","column":"A"},{"name":"Copy","column":"A"},{"name":"Fill","column":"B"}],
+         "rules":{"types":{"Num":{"type":"integer","convert":true},"Copy":{"type":"integer"}},
+                  "defaults":{"Fill":"zero"}}},
+        {"name":"raw","data_start_row":2,
+         "columns":[{"name":"Raw","column":"A"},{"name":"Fill","column":"B"}],
+         "rules":{"select":["Raw","Fill"],"where":{"column":"Raw","op":"eq","value":"12"}}},
+        {"name":"strict","data_start_row":2,"columns":[{"name":"Num","column":"A"}],
+         "rules":{"types":{"Num":{"type":"integer"}},"defaults":{"Num":0}}}]}"#;
+    let scan = scan_csv_after(&input, mask, 0);
+    scan.outcome.unwrap();
+    let records: Vec<_> = scan
+        .records
+        .iter()
+        .map(|r| {
+            let r = serde_json::to_value(r).unwrap();
+            (
+                r["table"].as_str().unwrap().to_owned(),
+                r["row"].as_u64().unwrap(),
+                r["kind"].as_str().unwrap().to_owned(),
+                r["values"].clone(),
+                r["source_types"].clone(),
+            )
+        })
+        .collect();
+    let expected = [
+        (
+            "typed",
+            2,
+            "matched",
+            serde_json::json!({"Num":12,"Copy":12,"Fill":"zero"}),
+        ),
+        (
+            "raw",
+            2,
+            "matched",
+            serde_json::json!({"Raw":"12","Fill":null}),
+        ),
+        ("strict", 2, "rejected", serde_json::json!({"Num":"12"})),
+        (
+            "typed",
+            3,
+            "matched",
+            serde_json::json!({"Num":7,"Copy":7,"Fill":"y"}),
+        ),
+        (
+            "raw",
+            3,
+            "rejected",
+            serde_json::json!({"Raw":"7","Fill":"y"}),
+        ),
+        ("strict", 3, "rejected", serde_json::json!({"Num":"7"})),
+    ];
+    assert_eq!(records.len(), expected.len());
+    for (actual, (table, row, kind, values)) in records.iter().zip(expected) {
+        assert_eq!(
+            (actual.0.as_str(), actual.1, actual.2.as_str()),
+            (table, row, kind)
+        );
+        assert_eq!(actual.3, values, "{table} row {row}");
+        assert!(actual
+            .4
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|t| t != "integer"));
+    }
+    assert_eq!(scan.statistics["defaults"], 1);
+    assert_eq!(scan.statistics["reasons"]["TYPE_MISMATCH"], 2);
+    assert_eq!(scan.statistics["reasons"]["FILTER_NOT_MATCHED"], 1);
+}
