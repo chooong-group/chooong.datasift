@@ -23,6 +23,9 @@
   1048576-row worksheet limit; Parquet `row` stays Int64 and rejects larger values.
 - Reuse the CSV parser output buffer per reader and move decoded CSV fields
   instead of copying them.
+- Filter comparison constants (`eq`, `ne`, `in`, `gt`, `gte`, `lt`, `lte`) are
+  prepared once per compiled filter instead of being reparsed for every row.
+  Results, reasons and validation errors are unchanged.
 - Parquet export closes row groups at an approximately 16 MiB buffered-size
   target instead of after every batch. Long exports retain metadata for far
   fewer row groups, so memory no longer grows with every batch.
