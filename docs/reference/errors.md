@@ -66,3 +66,19 @@ human-readable exception text as a stable wire format. Diagnostic metadata inclu
 file/sheet/table identifiers; handle it according to the sensitivity of those names.
 CLI exit behavior is defined in [CLI](../api/cli.md#exit-status-and-diagnostics).
 [File safety](file-safety.md) defines what remains after a failed export/commit.
+
+## Inspection and preview
+
+`inspect_file` and `read_preview` raise `ValueError` synchronously for unavailable
+files, unsupported suffixes, malformed consumed input, unsupported encodings,
+invalid `CsvConfig`, unsafe/ambiguous ZIP relationships and resource limits.
+`read_preview` also rejects missing/non-worksheet names, invalid or overflowing
+coordinates and excessive windows. A valid window beyond stored data returns
+empty rows. Malformed dimension attributes are reported as `DimensionStatus.INVALID`
+with unknown bounds, rather than being used to size or truncate the preview.
+Copied/constructed `CsvConfig` instances are revalidated at the public boundary.
+
+All handles are released on native success/error; no partial preview is returned
+after a limit or parse error. These are bounded prefix operations, not whole-file
+validation: unread data and CRCs may still be invalid. See
+[raw preview](../guides/raw-preview.md) for precise extent and lookahead semantics.

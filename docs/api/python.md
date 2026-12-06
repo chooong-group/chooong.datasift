@@ -1,8 +1,48 @@
 # Python API
 
 Import the names documented here from `chooong.datasift`. Implementation modules
-`models`, `reader` and `rust` do not define additional stable import paths.
+`models`, `reader`, `inspection` and `rust` do not define additional stable import paths.
 The package includes `py.typed` and native stubs.
+
+## File inspection and physical preview
+
+```text
+inspect_file(path: str | Path, *, csv: CsvConfig | None = None) -> FileInfo
+read_preview(path: str | Path, *, sheet: str | None = None,
+             start_row: int = 1, start_column: int = 1,
+             row_limit: int = 25, column_limit: int = 20,
+             formulas: FormulaMode = FormulaMode.CACHED,
+             csv: CsvConfig | None = None) -> Preview
+```
+
+These eager APIs parse one file in Rust independently of masks/discovery. Coordinates
+are inclusive, positive and 1-based. `None` selects the first Excel worksheet or CSV's
+synthetic `csv` sheet. All returned models below are frozen, slotted dataclasses;
+collections are immutable tuples. The [raw preview guide](../guides/raw-preview.md)
+defines padding, EOF, raw types, formula caches, extent flags, errors and limits.
+
+| Public model | Fields |
+| --- | --- |
+| `FileInfo` | `format: FileFormat`, `sheets: tuple[SheetInfo, ...]` |
+| `SheetInfo` | `name: str`, `rows: int \| None`, `columns: int \| None`, `declared_range: str \| None`, `declared_rows: int \| None`, `declared_columns: int \| None`, `dimension_status: DimensionStatus` |
+| `Preview` | `sheet: str`, `start_row: int`, `start_column: int`, `column_count: int`, `rows: tuple[PreviewRow, ...]`, `has_more_rows: bool \| None`, `has_more_columns: bool \| None`, `date1904: bool \| None` |
+| `PreviewRow` | `number: int`, `cells: tuple[PreviewCell, ...]` |
+| `PreviewCell` | `kind: CellKind`, `value: str \| Decimal \| bool \| None`, `formula: PreviewFormula \| None`, `style_index: int \| None` |
+| `PreviewFormula` | `text: str \| None`, `kind: FormulaKind`, `reference: str \| None`, `shared_index: int \| None` |
+
+All enums are `StrEnum`. `FileFormat` is `XLSX="xlsx"`, `XLSM="xlsm"`, `CSV="csv"`.
+`DimensionStatus` is `UNKNOWN="unknown"`, `DECLARED="declared"`, `INVALID="invalid"`.
+`CellKind` is `EMPTY="empty"`, `TEXT="text"`, `NUMBER="number"`, `BOOLEAN="boolean"`,
+`ERROR="error"`, `DATE="date"`. `FormulaMode` is `CACHED="cached"`, `TEXT="text"`,
+`BOTH="both"`. `FormulaKind` is `NORMAL="normal"`, `SHARED="shared"`, `ARRAY="array"`,
+`DATA_TABLE="dataTable"`.
+
+`rows`/`columns` in metadata never silently use declared Excel dimensions. Actual
+extents remain unknown except for structurally empty worksheet metadata. CSV
+inspection does not scan even its first record. Preview numeric values use `Decimal`
+without rounding; numeric date serials remain numbers and ISO-date cells remain text.
+Only returned representations are adapted in Python; file parsing and limits stay
+in Rust. No new Python runtime dependency is needed.
 
 ## Readers and writers
 

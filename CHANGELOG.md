@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Native file inspection and bounded physical XLSX/XLSM/CSV previews with immutable
+  typed models, explicit unverified dimensions, exact numeric values and formula modes.
+
+### Fixed
+
+- Bound streaming XML tokens, shared-string counts, ZIP metadata and CSV field/record
+  buffers before large allocations, including skipped preview input.
+
 ### Changed
 
 - Simplify CI and tag-triggered PyPI releases while retaining native wheels for

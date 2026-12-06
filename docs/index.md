@@ -17,6 +17,7 @@ or [exporting](guides/exporting.md).
 
 | Task | Guide |
 | --- | --- |
+| List sheets or read physical raw windows | [File inspection and raw preview](guides/raw-preview.md) |
 | Locate offset, adjacent or stacked tables | [Automatic table discovery](guides/automatic-table-discovery.md) |
 | Handle comments, multiline headers or known source windows | [Complex layouts](guides/complex-layouts.md) |
 | Combine AND/OR/NOT, regex and comparisons | [Advanced filtering](guides/advanced-filtering.md) |
@@ -55,7 +56,7 @@ need [anchors or explicit sources](concepts/table-discovery.md).
   [file safety](reference/file-safety.md): constraints and failure handling.
 
 DataSift does not read XLS/XLSB or encrypted workbooks, calculate formulas or write
-Excel files. It reads cached formula results. Rows stream, but shared strings,
+Excel files. Scans read cached formula results; raw previews can also expose stored formula texts. Rows stream, but shared strings,
 metadata and batches still require memory. See [streaming](concepts/streaming.md).
 
 Developers can start with [architecture](development/architecture.md),
