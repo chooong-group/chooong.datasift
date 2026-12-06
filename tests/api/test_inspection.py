@@ -309,3 +309,76 @@ def test_missing_formula_cache_is_distinct_from_cached_empty_text(tmp_path: Path
         CellKind.EMPTY,
     ]
     assert [cell.formula.text for cell in cells] == ['"text"', '""', '"text"', "1/0"]
+
+
+@pytest.mark.parametrize("cache", ["not-a-number", "NaN", "1e10000"])
+def test_text_only_formulas_do_not_decode_invalid_numeric_caches(
+    tmp_path: Path,
+    cache: str,
+) -> None:
+    path = tmp_path / "invalid-cache.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                f'<row r="1"><c r="A1"><f>1+2</f><v>{cache}</v></c></row>',
+            ),
+        ),
+    )
+    cell = (
+        read_preview(path, formulas=FormulaMode.TEXT, row_limit=1, column_limit=1).rows[0].cells[0]
+    )
+    assert (cell.kind, cell.value, cell.formula.text) == (CellKind.NUMBER, None, "1+2")
+    for mode in (FormulaMode.CACHED, FormulaMode.BOTH):
+        with pytest.raises(ValueError, match="Invalid Excel number|Nonfinite Excel number"):
+            read_preview(path, formulas=mode, row_limit=1, column_limit=1)
+    # Text mode only suppresses caches on formula cells.
+    rewrite(path, "xl/worksheets/part-17.xml", "<f>1+2</f>", "")
+    with pytest.raises(ValueError, match="Invalid Excel number|Nonfinite Excel number"):
+        read_preview(path, formulas=FormulaMode.TEXT, row_limit=1, column_limit=1)
+
+
+def test_text_only_formula_kinds_describe_stored_caches_without_validation(tmp_path: Path) -> None:
+    path = tmp_path / "kinds.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                '<row r="1"><c r="A1" t="b"><f>TRUE()</f><v>not-bool</v></c>'
+                '<c r="B1" t="str"><f>""</f><v/></c>'
+                '<c r="C1" t="s"><f>"a"</f><v>999999</v></c>'
+                '<c r="D1" t="e"><f>1/0</f><v>#DIV/0!</v></c>'
+                '<c r="E1" t="d"><f>NOW()</f><v>2026-12-06</v></c>'
+                '<c r="F1"><f>1</f><v/></c>'
+                '<c r="G1" t="str"><f>"missing"</f></c></row>',
+            ),
+        ),
+    )
+    cells = read_preview(path, formulas=FormulaMode.TEXT, column_limit=7).rows[0].cells
+    assert [cell.kind for cell in cells] == [
+        CellKind.BOOLEAN,
+        CellKind.TEXT,
+        CellKind.TEXT,
+        CellKind.ERROR,
+        CellKind.DATE,
+        CellKind.EMPTY,
+        CellKind.EMPTY,
+    ]
+    assert all(cell.value is None and cell.formula is not None for cell in cells)
+
+
+def test_text_only_formula_mode_still_enforces_cache_text_limits(tmp_path: Path) -> None:
+    path = tmp_path / "oversized-cache.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                '<row r="1"><c r="A1"><f>1</f><v>' + "9" * (2 * 1024 * 1024 + 1) + "</v></c></row>",
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="2 MiB"):
+        read_preview(path, formulas=FormulaMode.TEXT, row_limit=1, column_limit=1)

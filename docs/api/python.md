@@ -41,6 +41,14 @@ All enums are `StrEnum`. `FileFormat` is `XLSX="xlsx"`, `XLSM="xlsm"`, `CSV="csv
 extents remain unknown except for structurally empty worksheet metadata. CSV
 inspection does not scan even its first record. Preview numeric values use `Decimal`
 without rounding; numeric date serials remain numbers and ISO-date cells remain text.
+For formula cells, `CellKind` describes stored cache metadata independently of
+whether `value` is suppressed. `TEXT` mode does not decode or validate the cache;
+it may return `CellKind.NUMBER` with `value=None` for a malformed numeric cache.
+Missing caches are `EMPTY`, while an explicitly cached empty string remains `TEXT`.
+The [formula contract](../guides/raw-preview.md#raw-values-and-formulas) gives the
+full empty-cache and error semantics. Non-formula cells and other modes retain
+their decoding checks; XML/resource limits remain active.
+
 Only returned representations are adapted in Python; file parsing and limits stay
 in Rust. No new Python runtime dependency is needed.
 

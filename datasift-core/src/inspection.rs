@@ -147,6 +147,18 @@ impl PreviewCell {
         let raw = cell.value.trim();
         let (kind, value) = if !cell.has_value {
             ("empty", None)
+        } else if cell.formula.is_some() && mode == FormulaMode::Text {
+            // Preserve stored type metadata without decoding a suppressed cache.
+            let kind = match cell.kind {
+                "" | "n" | "s" | "b" if raw.is_empty() => "empty",
+                "" | "n" => "number",
+                "s" | "str" | "inlineStr" => "text",
+                "b" => "boolean",
+                "e" => "error",
+                "d" => "date",
+                other => return Err(format!("Unsupported Excel cell type {other:?}")),
+            };
+            (kind, None)
         } else {
             match cell.kind {
                 "" | "n" if raw.is_empty() => ("empty", None),
@@ -169,11 +181,7 @@ impl PreviewCell {
         };
         Ok(Self {
             kind,
-            value: if cell.formula.is_some() && mode == FormulaMode::Text {
-                None
-            } else {
-                value
-            },
+            value,
             formula: cell.formula.map(|f: &Formula| PreviewFormula {
                 text: if mode == FormulaMode::Cached || f.text.is_empty() {
                     None

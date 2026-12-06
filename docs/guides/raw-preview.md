@@ -122,7 +122,20 @@ its missing padding cells alone are `None` and its `date1904`/style indices are 
 | `FormulaMode.TEXT` | `None`; non-formula cells retain their values | Stored formula text, if available |
 | `FormulaMode.BOTH` | Cached native value, or `None` when absent | Stored formula text, if available |
 
-`kind` describes the stored cached type even when text mode omits its value.
+`kind` describes the stored cached type, not the Python type of `value` and not
+whether the cache is valid. In `TEXT` mode, a numeric formula can therefore have
+`kind=CellKind.NUMBER` and `value=None`, even if the suppressed cache is malformed.
+Its cache is not decoded, converted or validated. Non-formula cells still decode
+normally; `CACHED` and `BOTH` still reject invalid numeric/boolean caches or invalid
+shared-string indices when the cell is selected. XML structure, encoding and parser
+size/depth limits apply in every mode, including to suppressed caches.
+
+A missing value element yields `CellKind.EMPTY` in all modes. An explicitly empty
+string cache (`t="str"` with `<v/>`) retains `CellKind.TEXT`; an empty numeric,
+boolean or shared-string-index cache has `CellKind.EMPTY`. The type metadata does
+not imply that a non-null `value` is available. These rules preserve the existing
+model and enum; no separate formula cell kind is introduced.
+
 `formula` is present for formula cells in every mode. Its text is the raw OOXML
 formula without adding `=`. `PreviewFormula.kind` is `FormulaKind.NORMAL`,
 `SHARED`, `ARRAY` or `DATA_TABLE`; `reference` and `shared_index` retain the OOXML
