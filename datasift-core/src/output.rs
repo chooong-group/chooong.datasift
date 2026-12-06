@@ -11,7 +11,7 @@ use arrow_array::{
 };
 use arrow_buffer::{i256, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
-use parquet::arrow::ArrowWriter;
+use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -239,6 +239,15 @@ fn parquet_batch(records: &[Record]) -> Result<RecordBatch, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Byte budget of one in-progress Parquet row group.
+///
+/// The whole row group is buffered until it is flushed, and the file writer keeps
+/// metadata and page indexes for every flushed row group until the footer is
+/// written. Bounding row groups by bytes, not rows, keeps the buffer bounded for
+/// wide rows and large strings while avoiding one row group per batch. This is a
+/// flush target based on parquet's estimates, not a hard RAM limit.
+const ROW_GROUP_BYTES: usize = 16 * 1024 * 1024;
+
 enum Writer {
     Json(BufWriter<File>, bool),
     Parquet(Box<ArrowWriter<File>>),
@@ -255,8 +264,12 @@ impl Writer {
     }
     fn from_file(file: File, parquet: bool, rejected: bool) -> Result<Self, String> {
         if parquet {
+            let properties = WriterProperties::builder()
+                .set_max_row_group_bytes(Some(ROW_GROUP_BYTES))
+                .build();
             Ok(Self::Parquet(Box::new(
-                ArrowWriter::try_new(file, schema(), None).map_err(|e| e.to_string())?,
+                ArrowWriter::try_new(file, schema(), Some(properties))
+                    .map_err(|e| e.to_string())?,
             )))
         } else {
             Ok(Self::Json(BufWriter::new(file), rejected))
@@ -279,7 +292,11 @@ impl Writer {
                 writer
                     .write(&parquet_batch(records)?)
                     .map_err(|e| e.to_string())?;
-                writer.flush().map_err(|e| e.to_string())?;
+                // The byte limit above uses the encoded-size estimate; unencoded
+                // buffers such as dictionary keys are only visible here.
+                if writer.memory_size() >= ROW_GROUP_BYTES {
+                    writer.flush().map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(())

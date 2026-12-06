@@ -70,48 +70,52 @@ fn concurrent_writer_lock_is_exclusive() {
 
 #[test]
 fn encoding_failure_preserves_both_previous_outputs_and_removes_stages() {
-    let directory = TestDir::new();
-    let input = directory.join("input.csv");
-    let matched = directory.join("matched.ndjson");
-    let rejected = directory.join("rejected.ndjson");
-    // Place the malformed byte after a full decoder buffer so rows have already
-    // reached both output streams before the scan fails.
-    let mut bytes = b"ID,Amount\na,1\n,bad\n".to_vec();
-    for _ in 0..2048 {
-        bytes.extend_from_slice(b"a,1\n");
+    // Parquet keeps rows buffered across batches, so the failure hits an
+    // unflushed row group.
+    for extension in ["ndjson", "parquet"] {
+        let directory = TestDir::new();
+        let input = directory.join("input.csv");
+        let matched = directory.join(&format!("matched.{extension}"));
+        let rejected = directory.join(&format!("rejected.{extension}"));
+        // Place the malformed byte after a full decoder buffer so rows have already
+        // reached both output streams before the scan fails.
+        let mut bytes = b"ID,Amount\na,1\n,bad\n".to_vec();
+        for _ in 0..2048 {
+            bytes.extend_from_slice(b"a,1\n");
+        }
+        bytes.extend_from_slice(b"broken,\xff\n");
+        fs::write(&input, &bytes).unwrap();
+        fs::write(&matched, b"previous matched\n").unwrap();
+        fs::write(&rejected, b"previous rejected\n").unwrap();
+        let mask = serde_json::json!({"sheet":null,"header":{"anchors":["ID","Amount"]},"required":["ID"],"types":{"Amount":{"type":"integer","convert":true}}}).to_string();
+        let error = export(
+            vec![input.to_string_lossy().into_owned()],
+            mask,
+            matched.to_string_lossy().into_owned(),
+            Some(rejected.to_string_lossy().into_owned()),
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("CSV"), "{error}");
+        assert_eq!(fs::read(&matched).unwrap(), b"previous matched\n");
+        assert_eq!(fs::read(&rejected).unwrap(), b"previous rejected\n");
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        let mut names = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                format!(".matched.{extension}.datasift.lock"),
+                format!(".rejected.{extension}.datasift.lock"),
+                "input.csv".into(),
+                format!("matched.{extension}"),
+                format!("rejected.{extension}")
+            ]
+        );
     }
-    bytes.extend_from_slice(b"broken,\xff\n");
-    fs::write(&input, &bytes).unwrap();
-    fs::write(&matched, b"previous matched\n").unwrap();
-    fs::write(&rejected, b"previous rejected\n").unwrap();
-    let mask = serde_json::json!({"sheet":null,"header":{"anchors":["ID","Amount"]},"required":["ID"],"types":{"Amount":{"type":"integer","convert":true}}}).to_string();
-    let error = export(
-        vec![input.to_string_lossy().into_owned()],
-        mask,
-        matched.to_string_lossy().into_owned(),
-        Some(rejected.to_string_lossy().into_owned()),
-        1,
-    )
-    .unwrap_err();
-    assert!(error.contains("CSV"), "{error}");
-    assert_eq!(fs::read(&matched).unwrap(), b"previous matched\n");
-    assert_eq!(fs::read(&rejected).unwrap(), b"previous rejected\n");
-    assert_eq!(fs::read(&input).unwrap(), bytes);
-    let mut names = fs::read_dir(directory.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            ".matched.ndjson.datasift.lock",
-            ".rejected.ndjson.datasift.lock",
-            "input.csv",
-            "matched.ndjson",
-            "rejected.ndjson"
-        ]
-    );
 }
 
 #[test]
