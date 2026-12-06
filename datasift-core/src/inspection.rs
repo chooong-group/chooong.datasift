@@ -145,23 +145,27 @@ impl PreviewCell {
             });
         }
         let raw = cell.value.trim();
-        let (kind, value) = match cell.kind {
-            "" | "n" if raw.is_empty() => ("empty", None),
-            "" | "n" => {
-                // Use existing numeric validation, but retain the untouched lexeme for Decimal.
-                xlsx::finish_cell(cell.kind, cell.value, cell.inline, strings)?;
-                ("number", Some(Scalar::Text(raw.to_owned())))
+        let (kind, value) = if !cell.has_value {
+            ("empty", None)
+        } else {
+            match cell.kind {
+                "" | "n" if raw.is_empty() => ("empty", None),
+                "" | "n" => {
+                    // Use existing numeric validation, but retain the untouched lexeme for Decimal.
+                    xlsx::finish_cell(cell.kind, cell.value, cell.inline, strings)?;
+                    ("number", Some(Scalar::Text(raw.to_owned())))
+                }
+                "inlineStr" => ("text", Some(Scalar::Text(cell.inline.to_owned()))),
+                "str" => ("text", Some(Scalar::Text(cell.value.to_owned()))),
+                "e" => ("error", Some(Scalar::Text(cell.value.to_owned()))),
+                "d" => ("date", Some(Scalar::Text(cell.value.to_owned()))),
+                _ => match xlsx::finish_cell(cell.kind, cell.value, cell.inline, strings)? {
+                    CellValue::Text(s) => ("text", Some(Scalar::Text(s))),
+                    CellValue::Bool(b) => ("boolean", Some(Scalar::Bool(b))),
+                    CellValue::Empty => ("empty", None),
+                    _ => return Err("Unsupported raw Excel value".into()),
+                },
             }
-            "inlineStr" => ("text", Some(Scalar::Text(cell.inline.to_owned()))),
-            "str" => ("text", Some(Scalar::Text(cell.value.to_owned()))),
-            "e" => ("error", Some(Scalar::Text(cell.value.to_owned()))),
-            "d" => ("date", Some(Scalar::Text(cell.value.to_owned()))),
-            _ => match xlsx::finish_cell(cell.kind, cell.value, cell.inline, strings)? {
-                CellValue::Text(s) => ("text", Some(Scalar::Text(s))),
-                CellValue::Bool(b) => ("boolean", Some(Scalar::Bool(b))),
-                CellValue::Empty => ("empty", None),
-                _ => return Err("Unsupported raw Excel value".into()),
-            },
         };
         Ok(Self {
             kind,

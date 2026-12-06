@@ -548,6 +548,7 @@ pub(crate) struct RawCell<'a> {
     pub style: usize,
     pub formula: Option<&'a Formula>,
     pub empty: bool,
+    pub has_value: bool,
 }
 
 impl Sink<'_> {
@@ -854,6 +855,7 @@ pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
     let mut cell_kind = String::new();
     let mut style = 0_usize;
     let mut raw_value = String::new();
+    let mut has_value = false;
     let mut inline_value = String::new();
     let mut cell_col = 0_usize;
     let mut next_cell_col = 0_usize;
@@ -919,19 +921,26 @@ pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
                         .transpose()?
                         .unwrap_or(0);
                     raw_value.clear();
+                    has_value = false;
                     inline_value.clear();
                     formula = None;
                     in_cell = true;
                     in_inline = false;
                     field = Field::None;
                 }
-                "is" if in_cell => in_inline = true,
+                "is" if in_cell => {
+                    in_inline = true;
+                    has_value = true;
+                }
                 "rPh" if in_inline => in_phonetic = true,
                 "f" if in_cell => {
                     formula = Some(Formula::from_element(e)?);
                     field = Field::Formula;
                 }
-                "v" if in_cell => field = Field::Value,
+                "v" if in_cell => {
+                    field = Field::Value;
+                    has_value = true;
+                }
                 "t" if in_inline && !in_phonetic => field = Field::Inline,
                 "row" | "c" => return Err("Excel row or cell outside sheetData/row".into()),
                 _ => (),
@@ -948,6 +957,7 @@ pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
                     }
                 }
                 "f" if in_cell => formula = Some(Formula::from_element(e)?),
+                "v" | "is" if in_cell => has_value = true,
                 "row" if in_sheet_data => {
                     if in_row || depth != 2 {
                         return Err("Invalid or nested <row> elements".into());
@@ -987,6 +997,7 @@ pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
                                 .unwrap_or(0),
                             formula: None,
                             empty: true,
+                            has_value: false,
                         },
                         shared,
                     )?;
@@ -1043,6 +1054,7 @@ pub(crate) fn scan_worksheet<V: WorksheetVisitor>(
                             style,
                             formula: formula.as_ref(),
                             empty: false,
+                            has_value,
                         },
                         shared,
                     )

@@ -283,3 +283,29 @@ def test_maximum_csv_coordinate_does_not_overflow_and_empty_cells_stay_compatibl
         },
     }
     assert [dict(row) for row in iter_matching_rows(path, mask)] == [{"Value": None}]
+
+
+def test_missing_formula_cache_is_distinct_from_cached_empty_text(tmp_path: Path) -> None:
+    path = tmp_path / "caches.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                '<row r="1"><c r="A1" t="str"><f>"text"</f></c>'
+                '<c r="B1" t="str"><f>""</f><v/></c>'
+                '<c r="C1" t="str"><f>"text"</f><v>text</v></c>'
+                '<c r="D1" t="e"><f>1/0</f></c></row>',
+            ),
+        ),
+    )
+    preview = read_preview(path, formulas=FormulaMode.BOTH, row_limit=1, column_limit=4)
+    cells = preview.rows[0].cells
+    assert [cell.value for cell in cells] == [None, "", "text", None]
+    assert [cell.kind for cell in cells] == [
+        CellKind.EMPTY,
+        CellKind.TEXT,
+        CellKind.TEXT,
+        CellKind.EMPTY,
+    ]
+    assert [cell.formula.text for cell in cells] == ['"text"', '""', '"text"', "1/0"]
