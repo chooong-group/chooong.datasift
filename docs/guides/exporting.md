@@ -64,7 +64,9 @@ separate nanosecond remainder. For offset datetimes, timestamps are UTC and the
 original offset is retained; null offset means civil local time. Money retains
 its currency. Reasons/source types are JSON stored in UTF-8 fields. The fixed
 schema preserves different table shapes without inference or a full input scan;
-writing uses bounded batches/row groups.
+writing uses bounded batches. A row group spans batches and is closed once
+parquet's buffered-size estimate reaches about 16 MiB (or 1,048,576 rows); this
+is a flush target, not a hard memory limit.
 
 ### Interpreting the generated schema
 

@@ -19,6 +19,9 @@
 
 - Reuse the CSV parser output buffer per reader and move decoded CSV fields
   instead of copying them.
+- Parquet export closes row groups at an approximately 16 MiB buffered-size
+  target instead of after every batch. Long exports retain metadata for far
+  fewer row groups, so memory no longer grows with every batch.
 - Simplify CI and tag-triggered PyPI releases while retaining native wheels for
   Linux x86_64/ARM64, macOS x86_64/ARM64 and Windows x86_64.
 - Consolidate bundled third-party license notices and remove custom release tooling.
