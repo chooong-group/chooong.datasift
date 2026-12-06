@@ -92,6 +92,9 @@ pub struct Sink<'a> {
     discovery: crate::discovery::Discovery,
     blocked: Vec<BlockedRegion<'a>>,
     pending_sources: Vec<(&'a TableSource, Vec<Vec<CellValue>>)>,
+    /// Original cells displaced while one table's effective values occupy the row.
+    /// Reused per table; at most one entry per column binding.
+    displaced: Vec<(usize, CellValue)>,
 }
 impl<'a> Sink<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -129,6 +132,7 @@ impl<'a> Sink<'a> {
             pending_sources: Vec::new(),
             discovery: Default::default(),
             blocked: Vec::new(),
+            displaced: Vec::new(),
         }
     }
     pub fn has_headers(&self) -> bool {
@@ -594,7 +598,7 @@ impl<'a> Sink<'a> {
         }
         Ok(())
     }
-    pub fn on_row(&mut self, number: u64, row: Vec<CellValue>) -> Result<(), String> {
+    pub fn on_row(&mut self, number: u64, mut row: Vec<CellValue>) -> Result<(), String> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -732,29 +736,34 @@ impl<'a> Sink<'a> {
             {
                 continue;
             }
-            let mut transformed = (!table.rules.defaults.is_empty()
-                || !table.rules.types.is_empty())
-            .then(|| row.clone());
+            // Effective values replace only the changed cells of the owned row; the
+            // displaced originals are restored before rejects, source types or the
+            // next table read the row.
+            let transform = !table.rules.defaults.is_empty() || !table.rules.types.is_empty();
+            let original_len = row.len();
             let mut reasons = table.schema_reasons.clone();
-            if let Some(effective) = &mut transformed {
+            if transform {
+                self.displaced.clear();
                 for (name, pos) in &table.names {
-                    if effective.len() <= *pos {
-                        effective.resize(*pos + 1, CellValue::Empty);
+                    if row.len() <= *pos {
+                        row.resize(*pos + 1, CellValue::Empty);
                     }
-                    let cell = &mut effective[*pos];
+                    let cell = &row[*pos];
+                    let mut replacement = None;
                     if cell.empty() {
                         if let Some(default) = table.rules.defaults.get(name) {
-                            *cell = CellValue::from_json(default)?;
+                            replacement = Some(CellValue::from_json(default)?);
                             self.stats.defaults += 1;
                         }
                     }
                     if let Some(rule) = table.rules.types.get(name) {
-                        match convert(cell, rule, self.date1904) {
+                        let current = replacement.as_ref().unwrap_or(cell);
+                        match convert(current, rule, self.date1904) {
                             Ok(converted) => {
-                                if &converted != cell {
+                                if &converted != current {
                                     self.stats.conversions += 1;
                                 }
-                                *cell = converted;
+                                replacement = Some(converted);
                             }
                             Err(_) => reasons.push(Reason {
                                 code: if rule.convert {
@@ -765,8 +774,9 @@ impl<'a> Sink<'a> {
                                 column: Some(name.clone()),
                             }),
                         }
-                        if !cell.empty()
-                            && !is_type(cell, rule.target)
+                        let current = replacement.as_ref().unwrap_or(cell);
+                        if !current.empty()
+                            && !is_type(current, rule.target)
                             && !reasons.iter().any(|r| r.column.as_ref() == Some(name))
                         {
                             reasons.push(Reason {
@@ -775,20 +785,24 @@ impl<'a> Sink<'a> {
                             });
                         }
                     } else if let CellValue::NumberText(raw) | CellValue::StyledNumber { raw, .. } =
-                        cell
+                        replacement.as_ref().unwrap_or(cell)
                     {
-                        *cell = CellValue::number(raw)?;
+                        replacement = Some(CellValue::number(raw)?);
                     }
-                    if cell.empty() && table.rules.required.contains(name) {
+                    if replacement.as_ref().unwrap_or(cell).empty()
+                        && table.rules.required.contains(name)
+                    {
                         reasons.push(Reason {
                             code: ReasonCode::RequiredMissing,
                             column: Some(name.clone()),
                         });
                     }
+                    if let Some(value) = replacement {
+                        let original = std::mem::replace(&mut row[*pos], value);
+                        self.displaced.push((*pos, original));
+                    }
                 }
-            }
-            let effective = transformed.as_ref().unwrap_or(&row);
-            if transformed.is_none() {
+            } else {
                 for (name, pos) in &table.names {
                     if row.get(*pos).is_none_or(CellValue::empty)
                         && table.rules.required.contains(name)
@@ -801,13 +815,9 @@ impl<'a> Sink<'a> {
                 }
             }
             if let Some(predicate) = &table.predicate {
-                reasons.extend(predicate.invalid_currencies(effective));
+                reasons.extend(predicate.invalid_currencies(&row));
             }
-            if table
-                .predicate
-                .as_ref()
-                .is_some_and(|p| !p.matches(effective))
-            {
+            if table.predicate.as_ref().is_some_and(|p| !p.matches(&row)) {
                 reasons.push(Reason {
                     code: ReasonCode::FilterNotMatched,
                     column: None,
@@ -822,10 +832,38 @@ impl<'a> Sink<'a> {
                     *self.stats.reasons.entry(reason.code).or_default() += 1;
                 }
             }
+            let matched_values = (matched && self.events).then(|| {
+                table
+                    .output
+                    .iter()
+                    .map(|(n, i)| (n.clone(), row.get(*i).unwrap_or(&CellValue::Empty).json()))
+                    .collect()
+            });
+            let matched_cells = (matched && !self.events).then(|| {
+                table
+                    .output
+                    .iter()
+                    .map(|(_, i)| row.get(*i).cloned().unwrap_or(CellValue::Empty))
+                    .collect::<Vec<_>>()
+            });
+            // Reverse order restores the original when one column has several bindings.
+            if transform {
+                for (pos, original) in self.displaced.drain(..).rev() {
+                    row[pos] = original;
+                }
+                row.truncate(original_len);
+            }
             if self.events {
                 if matched || self.rejects {
-                    let bindings = if matched { &table.output } else { &table.names };
-                    let values = if matched { effective } else { &row };
+                    let values = matched_values.unwrap_or_else(|| {
+                        table
+                            .names
+                            .iter()
+                            .map(|(n, i)| {
+                                (n.clone(), row.get(*i).unwrap_or(&CellValue::Empty).json())
+                            })
+                            .collect()
+                    });
                     self.records.push(Record {
                         kind: if matched {
                             RecordKind::Matched
@@ -836,15 +874,7 @@ impl<'a> Sink<'a> {
                         sheet: self.sheet.clone(),
                         table: table.name.clone(),
                         row: number,
-                        values: bindings
-                            .iter()
-                            .map(|(n, i)| {
-                                (
-                                    n.clone(),
-                                    values.get(*i).unwrap_or(&CellValue::Empty).json(),
-                                )
-                            })
-                            .collect(),
+                        values,
                         source_types: table
                             .names
                             .iter()
@@ -864,17 +894,12 @@ impl<'a> Sink<'a> {
                         self.flush()?;
                     }
                 }
-            } else if matched {
+            } else if let Some(values) = matched_cells {
                 let headers = table
                     .output
                     .iter()
                     .enumerate()
                     .map(|(i, (n, _))| (n.clone(), i))
-                    .collect();
-                let values = table
-                    .output
-                    .iter()
-                    .map(|(_, i)| effective.get(*i).cloned().unwrap_or(CellValue::Empty))
                     .collect();
                 self.use_headers(headers)?;
                 self.buffer.push(values);
