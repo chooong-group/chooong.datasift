@@ -142,12 +142,12 @@ fn csv_scan(
         }
         index = index.checked_add(1).ok_or("Too many CSV rows")?;
         let row = record
-            .iter()
+            .into_iter()
             .map(|s| {
                 if s.is_empty() {
                     CellValue::Empty
                 } else {
-                    CellValue::Text(s.to_owned())
+                    CellValue::Text(s)
                 }
             })
             .collect();
