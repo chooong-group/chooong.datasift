@@ -151,7 +151,8 @@ pub struct Record {
     pub file: String,
     pub sheet: String,
     pub table: String,
-    pub row: u32,
+    /// Physical Excel row or logical CSV record; CSV exceeds the u32 range.
+    pub row: u64,
     pub values: serde_json::Map<String, Value>,
     pub source_types: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

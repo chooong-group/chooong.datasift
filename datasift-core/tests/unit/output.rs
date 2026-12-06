@@ -60,7 +60,7 @@ fn parquet_roundtrip_preserves_exact_and_temporal_values() {
 fn parquet_row_groups_span_batches_and_respect_byte_budget() {
     let directory = TestDir::new();
     let path = directory.join("groups.parquet");
-    let record = |row: u32, text: String| Record {
+    let record = |row: u64, text: String| Record {
         kind: RecordKind::Matched,
         file: "synthetic.csv".into(),
         sheet: "csv".into(),

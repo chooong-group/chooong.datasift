@@ -17,6 +17,10 @@
 
 ### Changed
 
+- CSV record positions are 64-bit end to end: records, table names, table
+  explanations, diagnostics, NDJSON and Parquet keep exact positions above
+  4294967295 instead of failing with `Too many CSV rows`. XLSX/XLSM keep the
+  1048576-row worksheet limit; Parquet `row` stays Int64 and rejects larger values.
 - Reuse the CSV parser output buffer per reader and move decoded CSV fields
   instead of copying them.
 - Parquet export closes row groups at an approximately 16 MiB buffered-size

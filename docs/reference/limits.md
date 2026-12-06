@@ -16,7 +16,8 @@ texts and preserve physical gaps; see [raw preview](../guides/raw-preview.md).
 | Batch size | 1–65536 |
 | Excel columns / maximum CSV record width | 16384 |
 | Excel row number / explicit source row bounds | 1–1048576 |
-| CSV logical record counter | u32 (maximum 4294967295) |
+| CSV logical record counter | u64 (maximum 18446744073709551615) |
+| Parquet `row` column | Int64; a CSV record above 9223372036854775807 fails the export instead of wrapping |
 | Physical header rows | 1–32 |
 | Shared-strings XML | 512 MiB |
 | Workbook metadata XML part | 16 MiB |

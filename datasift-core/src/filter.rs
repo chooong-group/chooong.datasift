@@ -132,10 +132,12 @@ impl TableSource {
         Ok((first, last))
     }
 
-    pub fn contains_row(&self, row: u32) -> bool {
-        row >= self.data_start_row
-            && self.data_end_row.is_none_or(|end| row <= end)
-            && !self.skip_rows.contains(&row)
+    /// Source bounds stay within Excel rows; CSV records beyond them are compared
+    /// without narrowing so they cannot alias a configured row.
+    pub fn contains_row(&self, row: u64) -> bool {
+        row >= u64::from(self.data_start_row)
+            && self.data_end_row.is_none_or(|end| row <= u64::from(end))
+            && u32::try_from(row).map_or(true, |row| !self.skip_rows.contains(&row))
     }
 
     pub fn headers(&self) -> Result<HeaderLookup, String> {

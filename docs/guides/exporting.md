@@ -79,7 +79,7 @@ per input header. For the example above the matched record has `kind="matched"`,
 | Envelope field | Arrow type / contents |
 | --- | --- |
 | `kind`, `file`, `sheet`, `table` | Non-null UTF-8 strings |
-| `row` | Non-null Int64, physical Excel row / logical CSV record |
+| `row` | Non-null Int64, physical Excel row / logical CSV record; a CSV record above the Int64 maximum fails the export |
 | `values` | Non-null list of structs, each with a non-null UTF-8 `name` and nullable typed payloads |
 | `reasons`, `source_types` | Non-null UTF-8 containing JSON, not nested Arrow maps |
 

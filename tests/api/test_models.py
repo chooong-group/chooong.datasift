@@ -12,6 +12,7 @@ from chooong.datasift import (
     FilterMask,
     iter_matching_batches,
 )
+from chooong.datasift.models import ScanRecord, TableExplanation
 from tests.fixtures.excel import make_workbook
 from tests.fixtures.masks import contract_mask, pipeline_mask
 
@@ -84,3 +85,44 @@ def test_mask_errors_are_eager(xlsx: Path, condition: dict) -> None:
 def test_full_model_contract_roundtrip() -> None:
     spec = FilterMask.model_validate(pipeline_mask())
     assert FilterMask.model_validate_json(spec.model_dump_json()) == spec
+
+
+@pytest.mark.parametrize("row", [2**32 - 1, 2**32, 2**32 + 1, 2**63 - 1, 2**64 - 1])
+def test_native_csv_positions_above_u32_parse_as_exact_ints(row: int) -> None:
+    record = ScanRecord.model_validate_json(
+        json.dumps(
+            {
+                "kind": "matched",
+                "file": "input.csv",
+                "sheet": "csv",
+                "table": f"table-{row}-1",
+                "row": row,
+                "values": {"ID": "a"},
+                "source_types": {"ID": "string"},
+            }
+        )
+    )
+    assert record.row == row
+    explanation = TableExplanation.model_validate_json(
+        json.dumps(
+            {
+                "file": "input.csv",
+                "sheet": "csv",
+                "table": f"table-{row}-1",
+                "header_row": row,
+                "bindings": [["ID", 0]],
+                "defaults": [],
+                "types": [],
+                "type_rules": {},
+                "header": {},
+                "raw_headers": [["ID", 0]],
+                "data_start_row": row,
+                "data_end_row": row,
+            }
+        )
+    )
+    assert (explanation.header_row, explanation.data_start_row, explanation.data_end_row) == (
+        row,
+        row,
+        row,
+    )
