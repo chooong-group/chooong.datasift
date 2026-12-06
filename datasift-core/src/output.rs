@@ -193,6 +193,11 @@ fn parquet_batch(records: &[Record]) -> Result<RecordBatch, String> {
         Arc::new(cells),
         None,
     );
+    // Parquet keeps the established signed Int64 `row` column; reject rather than wrap.
+    let rows = records
+        .iter()
+        .map(|r| i64::try_from(r.row).map_err(|_| "Row position exceeds Parquet Int64 range"))
+        .collect::<Result<Vec<_>, _>>()?;
     let reasons: Vec<_> = records
         .iter()
         .map(|r| serde_json::to_string(&r.reasons))
@@ -222,9 +227,7 @@ fn parquet_batch(records: &[Record]) -> Result<RecordBatch, String> {
             Arc::new(StringArray::from(
                 records.iter().map(|r| r.table.as_str()).collect::<Vec<_>>(),
             )),
-            Arc::new(Int64Array::from(
-                records.iter().map(|r| i64::from(r.row)).collect::<Vec<_>>(),
-            )),
+            Arc::new(Int64Array::from(rows)),
             Arc::new(values),
             Arc::new(StringArray::from(reasons)),
             Arc::new(StringArray::from(

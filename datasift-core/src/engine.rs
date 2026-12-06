@@ -34,15 +34,15 @@ pub struct TableExplanation {
     file: String,
     sheet: String,
     table: String,
-    header_row: u32,
+    header_row: u64,
     bindings: Vec<(String, usize)>,
     raw_headers: Vec<(String, usize)>,
     defaults: Vec<String>,
     types: Vec<String>,
     type_rules: BTreeMap<String, crate::rules::TypeRule>,
     header: crate::rules::HeaderConfig,
-    data_start_row: u32,
-    data_end_row: Option<u32>,
+    data_start_row: u64,
+    data_end_row: Option<u64>,
 }
 
 struct Table<'a> {
@@ -52,7 +52,7 @@ struct Table<'a> {
     row_rules: Vec<(crate::rules::RowRule, Option<Expr>)>,
     rules: &'a Rules,
     source: Option<&'a TableSource>,
-    header_row: u32,
+    header_row: u64,
     repeated: bool,
     order: usize,
     first: usize,
@@ -65,7 +65,7 @@ struct Table<'a> {
 struct BlockedRegion<'a> {
     first: usize,
     last: usize,
-    header_row: u32,
+    header_row: u64,
     name: String,
     source: Option<&'a TableSource>,
 }
@@ -155,7 +155,7 @@ impl<'a> Sink<'a> {
     fn prepare(
         &mut self,
         (names, lookup): HeaderLookup,
-        number: u32,
+        number: u64,
         source: Option<&'a TableSource>,
         index: usize,
         raw: &[CellValue],
@@ -311,8 +311,11 @@ impl<'a> Sink<'a> {
             types: rules.types.keys().cloned().collect(),
             type_rules: rules.types.clone(),
             header: rules.header.clone(),
-            data_start_row: source.map(|s| s.data_start_row).unwrap_or(number + 1),
-            data_end_row: source.and_then(|s| s.data_end_row),
+            data_start_row: match source {
+                Some(source) => u64::from(source.data_start_row),
+                None => number.checked_add(1).ok_or("Too many CSV rows")?,
+            },
+            data_end_row: source.and_then(|s| s.data_end_row).map(u64::from),
         });
         if !reasons.is_empty() {
             self.stats.schema_errors = true;
@@ -397,7 +400,7 @@ impl<'a> Sink<'a> {
         }
         Ok(())
     }
-    pub fn selects_cell(&self, row: u32, col: usize) -> bool {
+    pub fn selects_cell(&self, row: u64, col: usize) -> bool {
         if self.free_discovery() {
             return true;
         }
@@ -416,7 +419,7 @@ impl<'a> Sink<'a> {
     pub(crate) fn needs_exact_numbers(&self) -> bool {
         !self.config.rules.types.is_empty() || self.tables.iter().any(|t| !t.rules.types.is_empty())
     }
-    fn discover(&mut self, number: u32, row: &[CellValue]) -> Result<(), String> {
+    fn discover(&mut self, number: u64, row: &[CellValue]) -> Result<(), String> {
         let h = &self.config.rules.header;
         if !self.config.required_columns.is_empty() && !self.tables.is_empty() && !row.iter().any(|v|matches!(v,CellValue::Text(s) if self.config.header_labels.contains(s) || ((h.trim||h.lowercase||h.unicode.is_some()||h.collapse_whitespace||!h.aliases.is_empty()) && self.config.header_labels.contains(&h.normalize(s))))){return Ok(());}
         let mut normalized: Vec<_> = row
@@ -591,7 +594,7 @@ impl<'a> Sink<'a> {
         }
         Ok(())
     }
-    pub fn on_row(&mut self, number: u32, row: Vec<CellValue>) -> Result<(), String> {
+    pub fn on_row(&mut self, number: u64, row: Vec<CellValue>) -> Result<(), String> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -599,13 +602,14 @@ impl<'a> Sink<'a> {
         let mut header_row = std::borrow::Cow::Borrowed(&row);
         if !self.merges.is_empty() {
             for merge in &self.merges {
-                if merge.first_row == number {
+                // Merges are XLSX-only and bounded to u32 worksheet rows.
+                if u64::from(merge.first_row) == number {
                     if let Some(value) = header_row.get(merge.first_col) {
                         self.merge_values
                             .insert((merge.first_row, merge.first_col), value.clone());
                     }
                 }
-                if merge.first_row <= number && number <= merge.last_row {
+                if u64::from(merge.first_row) <= number && number <= u64::from(merge.last_row) {
                     if let Some(value) = self.merge_values.get(&(merge.first_row, merge.first_col))
                     {
                         let row = header_row.to_mut();
@@ -622,13 +626,11 @@ impl<'a> Sink<'a> {
         let mut prepared = Vec::new();
         let mut invalid = Vec::new();
         for (index, (source, buffer)) in self.pending_sources.iter_mut().enumerate() {
-            if source
-                .header_rows(self.config.rules.header.rows)
-                .contains(&number)
-            {
+            let rows = source.header_rows(self.config.rules.header.rows);
+            if u64::from(rows.start) <= number && number < u64::from(rows.end) {
                 buffer.push(header_row.to_vec());
             }
-            if source.header_rows(self.config.rules.header.rows).end == number + 1 {
+            if number.checked_add(1) == Some(u64::from(rows.end)) {
                 let header = &source.rules.as_ref().unwrap_or(&self.config.rules).header;
                 let (first, last) = source.column_bounds()?;
                 let width = buffer.iter().map(Vec::len).max().unwrap_or(0).min(last + 1);
@@ -715,7 +717,9 @@ impl<'a> Sink<'a> {
                 RowClass::Data
             };
             for (rule, predicate) in &table.row_rules {
-                if (rule.rows.is_empty() || rule.rows.contains(&number))
+                // Configured rule rows are u32; larger CSV records can never match them.
+                if (rule.rows.is_empty()
+                    || u32::try_from(number).is_ok_and(|n| rule.rows.contains(&n)))
                     && predicate.as_ref().is_none_or(|p| p.matches(&row))
                 {
                     class = rule.classification;
@@ -886,7 +890,7 @@ impl<'a> Sink<'a> {
             && self.config.sources.is_none()
             && self.config.required_columns.is_empty()
     }
-    fn quarantine(&mut self, number: u32, first: usize, last: usize) -> Result<(), String> {
+    fn quarantine(&mut self, number: u64, first: usize, last: usize) -> Result<(), String> {
         self.stats.schema_errors = true;
         if self.headers.is_none() {
             self.use_headers(vec![])?;
@@ -905,7 +909,7 @@ impl<'a> Sink<'a> {
         });
         Ok(())
     }
-    fn reject_blocked(&mut self, number: u32, row: &[CellValue]) -> Result<(), String> {
+    fn reject_blocked(&mut self, number: u64, row: &[CellValue]) -> Result<(), String> {
         for index in 0..self.blocked.len() {
             let region = &self.blocked[index];
             if region.source.is_some_and(|s| !s.contains_row(number))

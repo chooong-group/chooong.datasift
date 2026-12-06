@@ -118,6 +118,25 @@ fn csv_scan(
     rejects: bool,
     stats: &mut Statistics,
 ) -> Result<(), String> {
+    csv_scan_after(
+        path, config, batch_size, sender, cancelled, events, rejects, stats, 0,
+    )
+}
+/// `preceding` is the logical record number before the first physical record.
+/// Production always passes 0; tests use it to reach u32/u64 boundaries with
+/// tiny files while still running the real reader, sink and output records.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn csv_scan_after(
+    path: &Path,
+    config: &Config,
+    batch_size: usize,
+    sender: &SyncSender<Message>,
+    cancelled: &Arc<AtomicBool>,
+    events: bool,
+    rejects: bool,
+    stats: &mut Statistics,
+    preceding: u64,
+) -> Result<(), String> {
     let mut reader = crate::csv_input::CsvReader::open(path, &config.csv, u64::MAX)?;
     let mut sink = Sink::new(
         config,
@@ -135,7 +154,7 @@ fn csv_scan(
         return Err("CSV without headers requires explicit source bindings".into());
     }
     sink.initialize()?;
-    let mut index = 0_u32;
+    let mut index = preceding;
     while let Some(record) = reader.next_record()? {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(());

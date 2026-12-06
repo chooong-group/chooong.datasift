@@ -488,7 +488,7 @@ impl WorksheetVisitor for ScanVisitor<'_, '_> {
         strings: &[String],
     ) -> Result<(), String> {
         if cell.empty {
-            if self.sink.selects_cell(row, col) {
+            if self.sink.selects_cell(u64::from(row), col) {
                 put_cell(&mut self.row, col, CellValue::Empty)?;
             }
             return Ok(());
@@ -499,7 +499,8 @@ impl WorksheetVisitor for ScanVisitor<'_, '_> {
         Ok(())
     }
     fn end_row(&mut self, row: u32) -> Result<(), String> {
-        self.sink.on_row(row, std::mem::take(&mut self.row))
+        self.sink
+            .on_row(u64::from(row), std::mem::take(&mut self.row))
     }
     fn finish(&mut self) -> Result<(), String> {
         self.sink.finish()?;
@@ -612,7 +613,7 @@ impl Sink<'_> {
             style,
             ..
         } = cell;
-        if self.selects_cell(row, col) {
+        if self.selects_cell(u64::from(row), col) {
             if matches!(kind, "n" | "")
                 && !value.trim().is_empty()
                 && (!self.config.rules.types.is_empty()

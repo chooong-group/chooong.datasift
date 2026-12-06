@@ -73,8 +73,9 @@ assert [dict(row) for row in iter_matching_rows("raw.csv", mask)] == [
 check does not require column-binding mode: a header-bound source is also accepted.
 It does not otherwise change the shared discovery pipeline: with headers enabled,
 a source still sets its own start row; `header=True` does not blindly discard
-record 1. CSV input has a u32 logical record counter; explicit source bounds use
-Excel-compatible row limits. All exact fields/defaults are in
+record 1. CSV input has a u64 logical record counter, so records beyond 4294967295
+keep their exact position in records, table explanations and diagnostics; explicit
+source bounds and `row_policy` rows still use Excel-compatible row limits. All exact fields/defaults are in
 [filter models](../api/filters.md#csvconfig).
 
 A header-bound source still reads its declared header even when `header=False`:

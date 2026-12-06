@@ -4,7 +4,7 @@ use crate::value::CellValue;
 
 pub enum Event {
     Header {
-        number: u32,
+        number: u64,
         first: usize,
         raw: Vec<CellValue>,
         repeated: bool,
@@ -16,15 +16,15 @@ pub enum Event {
     Ambiguous {
         first: usize,
         last: usize,
-        start: u32,
-        pending: Vec<(u32, Vec<CellValue>)>,
+        start: u64,
+        pending: Vec<(u64, Vec<CellValue>)>,
     },
 }
 struct Region {
     first: usize,
     last: usize,
-    start: u32,
-    end: u32,
+    start: u64,
+    end: u64,
     rows: Vec<Vec<CellValue>>,
     confirmed: bool,
     repeat: usize,
@@ -68,11 +68,10 @@ fn issue(region: &mut Region) -> Event {
     let pending = if region.confirmed {
         vec![]
     } else {
-        region
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(offset, row)| (region.start + offset as u32, row.clone()))
+        // Candidate rows are consecutive, so positions come from the range without arithmetic.
+        (region.start..=region.end)
+            .zip(&region.rows)
+            .map(|(number, row)| (number, row.clone()))
             .collect()
     };
     Event::Ambiguous {
@@ -83,7 +82,7 @@ fn issue(region: &mut Region) -> Event {
     }
 }
 impl Discovery {
-    pub fn observe(&mut self, number: u32, row: &[CellValue], header: &HeaderConfig) -> Vec<Event> {
+    pub fn observe(&mut self, number: u64, row: &[CellValue], header: &HeaderConfig) -> Vec<Event> {
         let mut events = Vec::new();
         for region in &mut self.regions {
             let cells: Vec<_> = (region.first..=region.last)
@@ -127,7 +126,7 @@ impl Discovery {
                 } else if region.repeat != 0 || (all_text && !has_evidence) {
                     events.push(issue(region));
                 }
-            } else if number != region.end + 1 {
+            } else if region.end.checked_add(1) != Some(number) {
                 events.push(issue(region));
             } else if region.rows.len() < header.rows {
                 if all_text {
