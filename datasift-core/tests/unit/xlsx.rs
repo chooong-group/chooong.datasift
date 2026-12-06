@@ -115,3 +115,13 @@ fn worksheet_byte_budget_applies_before_a_distant_window() {
     .unwrap_err();
     assert!(error.contains("limit"), "{error}");
 }
+
+#[test]
+fn shared_string_limit_rejects_before_reserving_more_storage() {
+    let mut strings = vec![String::new(); 1_048_576];
+    let capacity = strings.capacity();
+    let error = push_shared_string(&mut strings, "overflow".into()).unwrap_err();
+    assert!(error.contains("1048576 entries"));
+    assert_eq!(strings.len(), 1_048_576);
+    assert_eq!(strings.capacity(), capacity);
+}

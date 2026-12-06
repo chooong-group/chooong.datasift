@@ -44,5 +44,35 @@ exceeding that budget raises instead of continuing a hidden complete scan.
 Lookahead reads one Excel row start or one complete CSV record. Parser checks
 still apply to skipped rows/columns. Memory includes a bounded current record/token,
 shared strings, ZIP/workbook metadata, at most 100000 preview cells, 8 MiB of returned
-text, serialization and Python models. It is not proportional to total worksheet
-row count. No fixed latency or RSS guarantee is implied by these format limits.
+text, serialization and Python models. Window storage is bounded by the requested
+rectangle; total process memory can still grow with shared strings and their
+allocation capacities. No fixed latency or RSS guarantee is implied by these limits.
+
+### Shared-string and distant-window risks
+
+The 512 MiB shared-string limit measures **uncompressed XML**, not retained string
+bytes or process RSS. A table can contain up to 1048576 allocated Rust strings.
+For a 24-byte `String` layout, the headers alone occupy 24 MiB at that many entries;
+text allocations, spare capacities, allocator overhead, XML/token buffers and
+workbook/ZIP metadata add to it. An XML file below the byte limit can therefore
+require substantially more than 512 MiB of process memory. The entry guard runs
+before pushing a new string, avoiding a reserve beyond the count limit. Neither
+limit is an absolute heap quota or proof that a worst-case table fits a given host.
+
+The complete table is loaded before any preview window is scanned, even when its
+cells are inline values, all formula caches are suppressed, or the requested row
+is beyond EOF. `inspect_file` avoids that table. Repeated `read_preview` calls load
+it again; there is no shared workbook cache. During parsing, strings coexist with
+the requested native window. Result serialization and Python adaptation introduce
+additional buffers/models; the 8 MiB returned-text bound is not a JSON-size or
+peak-RSS bound. JSON escaping can increase the serialized byte count.
+
+The 256 MiB worksheet/CSV budget counts consumed decompressed XML or decoded
+UTF-8 CSV bytes, separately from shared strings and metadata. It is not the
+compressed/input file size, an aggregate per-call memory budget or a time limit.
+Fixed-size input/decompression/decoder buffers can read ahead. UTF-16 input bytes
+also differ from decoded UTF-8 byte counts. A distant window can require expensive
+sequential decoding and then fail its prefix budget without returning any result.
+Excel row-number gaps do not imply that every missing row is stored or scanned;
+the actual serialized prefix determines the work. Use isolated process memory/time
+limits when host-level quotas are required; these parser bounds do not replace them.

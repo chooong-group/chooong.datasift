@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- Allow formula-text-only previews to ignore malformed cached values while retaining
+  stored cell kinds and parser limits. Reject excess shared strings before growing
+  the table beyond its entry limit.
 - Bound streaming XML tokens, shared-string counts, ZIP metadata and CSV field/record
   buffers before large allocations, including skipped preview input.
 

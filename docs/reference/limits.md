@@ -58,6 +58,13 @@ archives slightly below 16 MiB.
 These bounds are not a process RAM/time quota: shared strings, UTF-8 decoding,
 metadata, active schemas, eager preview models/serialization and queued batches
 also consume memory. Use external process memory/time limits for untrusted files.
+Shared-string counts are checked before a push can grow the table beyond its entry
+limit. The 512 MiB XML limit does not cap decoded string capacities, allocator
+headers or process RSS. Preview's 8 MiB text limit does not cover the shared-string
+table or JSON/model overhead. Prefix budgets count consumed decoded/decompressed
+bytes, with fixed-buffer read-ahead; they are not wall-clock quotas. See the
+[concrete memory risks](../guides/performance.md#shared-string-and-distant-window-risks).
+
 Scans stream full files and have no 256 MiB prefix budget. See
 [streaming](../concepts/streaming.md) and [raw previews](../guides/raw-preview.md).
 

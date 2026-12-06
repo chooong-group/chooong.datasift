@@ -188,3 +188,85 @@ def test_zip64_footer_is_bounded_before_library_allocation(
             inspect_file(path)
     else:
         assert inspect_file(path).sheets[0].name == "Data"
+
+
+@pytest.mark.parametrize("extra_entry", ["", "<si/>", "<si><t>overflow</t></si>"])
+def test_shared_string_entry_limit_includes_empty_and_unused_entries(
+    tmp_path: Path,
+    extra_entry: str,
+) -> None:
+    path = tmp_path / "strings.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                '<row r="1"><c r="A1" t="s"><v>1048575</v></c></row>',
+            ),
+        ),
+    )
+    with ZipFile(path) as archive:
+        original = archive.read("xl/sharedStrings.xml").decode()
+    document = "<sst>" + "<si/>" * 1048575 + "<si><t>last</t></si>" + extra_entry + "</sst>"
+    rewrite(path, "xl/sharedStrings.xml", original, document)
+    if extra_entry:
+        # Inspection does not load the table; preview rejects even an unused extra entry.
+        assert inspect_file(path).sheets[0].name == "Data"
+        with pytest.raises(ValueError, match="1048576 entries"):
+            read_preview(path, row_limit=1, column_limit=1)
+    else:
+        assert read_preview(path, row_limit=1, column_limit=1).rows[0].cells[0].value == "last"
+
+
+def test_shared_string_text_limit_is_enforced_even_for_an_unused_string(tmp_path: Path) -> None:
+    path = tmp_path / "unused-string.xlsx"
+    write_book(path, Sheet("Data", worksheet('<row r="1">' + cell("A", 1, "inline") + "</row>")))
+    with ZipFile(path) as archive:
+        original = archive.read("xl/sharedStrings.xml").decode()
+    rewrite(
+        path,
+        "xl/sharedStrings.xml",
+        original,
+        "<sst><si><t>" + "x" * (2 * 1024 * 1024 + 1) + "</t></si></sst>",
+    )
+    with pytest.raises(ValueError, match="2 MiB"):
+        read_preview(path, row_limit=1, column_limit=1)
+
+
+def test_declared_shared_string_counts_do_not_drive_allocation(tmp_path: Path) -> None:
+    path = tmp_path / "declared-count.xlsx"
+    write_book(path, Sheet("Data", worksheet('<row r="1">' + cell("A", 1, 0, "shared") + "</row>")))
+    rewrite(
+        path,
+        "xl/sharedStrings.xml",
+        "<sst ",
+        '<sst count="18446744073709551615" uniqueCount="18446744073709551615" ',
+    )
+    assert read_preview(path, row_limit=1, column_limit=1).rows[0].cells[0].value == "Customer"
+
+
+def test_far_preview_windows_retain_only_requested_physical_rows(tmp_path: Path) -> None:
+    path = tmp_path / "far.xlsx"
+    write_book(
+        path,
+        Sheet(
+            "Data",
+            worksheet(
+                '<row r="1048576">' + cell("B", 1048576, "last") + "</row>",
+            ),
+        ),
+    )
+    preview = read_preview(path, start_row=1048575, start_column=2, row_limit=2, column_limit=1)
+    assert [(row.number, row.cells[0].value) for row in preview.rows] == [
+        (1048575, None),
+        (1048576, "last"),
+    ]
+    assert preview.has_more_rows is False
+    csv = tmp_path / "far.csv"
+    with csv.open("w", encoding="utf-8") as output:
+        for number in range(100000):
+            output.write(f"{number},value\n")
+    result = read_preview(csv, start_row=100000, row_limit=1, column_limit=2)
+    assert len(result.rows) == 1
+    assert [cell.value for cell in result.rows[0].cells] == ["99999", "value"]
+    assert result.has_more_rows is False

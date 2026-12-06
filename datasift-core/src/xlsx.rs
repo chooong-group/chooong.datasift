@@ -371,13 +371,13 @@ pub(crate) fn load_shared_strings(
                 _ => (),
             },
             Event::Empty(ref e) if xml_tag(e.name().as_ref()) == "si" => {
-                strings.push(String::new())
+                push_shared_string(&mut strings, String::new())?
             }
             Event::End(ref e) => match xml_tag(e.name().as_ref()) {
                 "t" => in_t = false,
                 "rPh" => in_phonetic = false,
                 "si" => {
-                    strings.push(std::mem::take(&mut current));
+                    push_shared_string(&mut strings, std::mem::take(&mut current))?;
                     in_si = false;
                 }
                 _ => (),
@@ -395,12 +395,18 @@ pub(crate) fn load_shared_strings(
             }
             _ => (),
         }
-        if strings.len() > 1_048_576 {
-            return Err("Shared string table exceeds 1048576 entries".into());
-        }
         buf.clear();
     }
     Ok(strings)
+}
+
+fn push_shared_string(strings: &mut Vec<String>, value: String) -> Result<(), String> {
+    // Reject before Vec::push can reserve space beyond the table's entry limit.
+    if strings.len() >= 1_048_576 {
+        return Err("Shared string table exceeds 1048576 entries".into());
+    }
+    strings.push(value);
+    Ok(())
 }
 
 fn column_from_cell_reference(reference: &str) -> Result<usize, String> {
