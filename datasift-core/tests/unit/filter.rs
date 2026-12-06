@@ -180,3 +180,176 @@ fn explicit_source_can_bind_distinct_output_names_to_one_physical_column() {
     assert_eq!(lookup["ID"], 2);
     assert_eq!(lookup["OriginalID"], 2);
 }
+
+fn evaluate(rule: serde_json::Value, cell: CellValue) -> (bool, usize) {
+    let heads = [("c".to_string(), 0)].into_iter().collect();
+    let expr = Expr::compile(&rule, &heads).unwrap();
+    let row = [cell];
+    (expr.matches(&row), expr.invalid_currencies(&row).len())
+}
+
+#[test]
+fn prepared_numbers_keep_integer_exactness() {
+    let rule = |op: &str, raw: &str| {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        serde_json::json!({"column":"c","op":op,"value":value})
+    };
+    for (op, raw, cell, expected) in [
+        ("eq", "9007199254740992.0", 9_007_199_254_740_992, true),
+        ("eq", "9007199254740993.0", 9_007_199_254_740_993, false),
+        (
+            "in",
+            "[9007199254740993.0, 1]",
+            9_007_199_254_740_993,
+            false,
+        ),
+        ("eq", "9007199254740993", 9_007_199_254_740_993, true),
+        ("eq", "9223372036854775807", i64::MAX, true),
+        ("eq", "-9223372036854775808", i64::MIN, true),
+        ("gt", "9223372036854775806", i64::MAX, true),
+        ("gte", "9223372036854775808", i64::MAX, true),
+        ("lt", "-9223372036854775807", i64::MIN, true),
+        ("gt", "1e400", 1, false),
+    ] {
+        let rule = rule(op, raw);
+        assert_eq!(
+            evaluate(rule.clone(), CellValue::Integer(cell)).0,
+            expected,
+            "{rule}"
+        );
+    }
+    let rule = rule("eq", "0.1");
+    assert!(evaluate(rule.clone(), CellValue::Float(0.1)).0);
+    assert!(!evaluate(rule, CellValue::Float(-0.1)).0);
+}
+
+#[test]
+fn prepared_exact_values_compare_by_value_type_and_currency() {
+    let precise = rust_decimal::Decimal::from_str_exact("1234.560000000000000000000001").unwrap();
+    let decimal = |v: &str| serde_json::json!({"type":"decimal","value":v});
+    let money = |a: &str, c: &str| serde_json::json!({"type":"money","amount":a,"currency":c});
+    let eur = CellValue::Money {
+        amount: rust_decimal::Decimal::new(100, 2),
+        currency: "EUR".into(),
+    };
+    for (rule, cell, expected) in [
+        (
+            serde_json::json!({"column":"c","op":"gt","value":decimal("1234.56")}),
+            CellValue::Decimal(precise),
+            (true, 0),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"eq","value":decimal("1.00")}),
+            CellValue::Decimal(rust_decimal::Decimal::ONE),
+            (true, 0),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"lt","value":1.5}),
+            CellValue::NumberText("1.25".into()),
+            (true, 0),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"eq","value":"1"}),
+            CellValue::Decimal(rust_decimal::Decimal::ONE),
+            (false, 0),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"eq","value":money("1","EUR")}),
+            eur.clone(),
+            (true, 0),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"gte","value":money("1","USD")}),
+            eur.clone(),
+            (false, 1),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"in","value":[null, 1, money("1","USD"), money("1.0","EUR")]}),
+            eur.clone(),
+            (true, 1),
+        ),
+        (
+            serde_json::json!({"column":"c","op":"eq","value":1}),
+            eur,
+            (false, 0),
+        ),
+    ] {
+        assert_eq!(evaluate(rule.clone(), cell), expected, "{rule}");
+    }
+}
+
+#[test]
+fn prepared_dates_respect_type_and_offset() {
+    let zoned =
+        |s: &str| CellValue::ZonedDateTime(chrono::DateTime::parse_from_rfc3339(s).unwrap());
+    let value = |tag: &str, v: &str| serde_json::json!({"type":tag,"value":v});
+    let date = chrono::NaiveDate::from_ymd_opt(2021, 6, 1).unwrap();
+    for (op, constant, cell, expected) in [
+        (
+            "eq",
+            value("datetime", "2021-06-01T00:00:00Z"),
+            zoned("2021-06-01T02:00:00+02:00"),
+            true,
+        ),
+        (
+            "eq",
+            value("datetime", "2021-06-01T00:00:00"),
+            zoned("2021-06-01T00:00:00Z"),
+            false,
+        ),
+        (
+            "gte",
+            value("date", "2021-06-01"),
+            CellValue::Date(date),
+            true,
+        ),
+        (
+            "gte",
+            value("date", "2021-06-01"),
+            CellValue::DateTime(date.and_hms_opt(1, 0, 0).unwrap()),
+            false,
+        ),
+        (
+            "lt",
+            value("datetime", "2021-06-01T00:00:01"),
+            CellValue::IsoDate("2021-06-01T00:00:00".into()),
+            true,
+        ),
+        (
+            "eq",
+            value("date", "2021-06-01"),
+            CellValue::IsoDate("2021-06-01".into()),
+            true,
+        ),
+        (
+            "ne",
+            value("date", "2021-06-01"),
+            CellValue::IsoDate("2021-02-30".into()),
+            true,
+        ),
+    ] {
+        let rule = serde_json::json!({"column":"c","op":op,"value":constant});
+        assert_eq!(evaluate(rule.clone(), cell).0, expected, "{rule}");
+    }
+}
+
+#[test]
+fn currency_reasons_cover_branches_skipped_by_short_circuiting() {
+    let usd = serde_json::json!({"column":"c","op":"gte","value":{"type":"money","amount":"1","currency":"USD"}});
+    let cell = CellValue::Money {
+        amount: rust_decimal::Decimal::ONE,
+        currency: "EUR".into(),
+    };
+    for (rule, expected) in [
+        (
+            serde_json::json!({"any":[{"column":"c","op":"not_empty"}, usd, {"not": usd}]}),
+            (true, 2),
+        ),
+        (
+            serde_json::json!({"all":[{"column":"c","op":"is_empty"}, usd]}),
+            (false, 1),
+        ),
+    ] {
+        assert_eq!(evaluate(rule.clone(), cell.clone()), expected, "{rule}");
+    }
+}
