@@ -14,6 +14,7 @@ const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 pub struct CsvReader {
     input: BufReader<StrictDecoder<File>>,
     parser: csv_core::Reader,
+    output: Box<[u8; 8192]>,
     bytes_left: u64,
 }
 impl CsvReader {
@@ -28,6 +29,7 @@ impl CsvReader {
                 .delimiter(config.delimiter.as_bytes()[0])
                 .quote(config.quote.as_bytes()[0])
                 .build(),
+            output: Box::new([0_u8; 8192]),
             bytes_left: byte_limit,
         })
     }
@@ -35,7 +37,6 @@ impl CsvReader {
     pub fn next_record(&mut self) -> Result<Option<Vec<String>>, String> {
         let mut fields = Vec::new();
         let mut field = Vec::new();
-        let mut output = [0_u8; 8192];
         let mut record_bytes = 0_usize;
         loop {
             if self.bytes_left == 0 {
@@ -46,7 +47,9 @@ impl CsvReader {
                 .fill_buf()
                 .map_err(|e| format!("Corrupt CSV record: {e}"))?;
             let count = input.len().min(self.bytes_left as usize);
-            let (result, read, written) = self.parser.read_field(&input[..count], &mut output);
+            let (result, read, written) = self
+                .parser
+                .read_field(&input[..count], &mut self.output[..]);
             self.input.consume(read);
             self.bytes_left -= read as u64;
             record_bytes = record_bytes
@@ -58,7 +61,7 @@ impl CsvReader {
             if field.len() + written > MAX_CELL_BYTES {
                 return Err("CSV cell exceeds 2 MiB".into());
             }
-            field.extend_from_slice(&output[..written]);
+            field.extend_from_slice(&self.output[..written]);
             match result {
                 ReadFieldResult::Field { record_end } => {
                     if fields.len() == 16_384 {
