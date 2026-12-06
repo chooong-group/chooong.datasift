@@ -17,6 +17,8 @@
 
 ### Changed
 
+- Reuse the CSV parser output buffer per reader and move decoded CSV fields
+  instead of copying them.
 - Simplify CI and tag-triggered PyPI releases while retaining native wheels for
   Linux x86_64/ARM64, macOS x86_64/ARM64 and Windows x86_64.
 - Consolidate bundled third-party license notices and remove custom release tooling.
