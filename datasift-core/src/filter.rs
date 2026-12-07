@@ -295,15 +295,78 @@ pub(crate) fn referenced_columns(predicate: &Json) -> HashSet<String> {
     columns
 }
 
+/// A comparison value prepared once per compiled filter. Each field caches exactly
+/// what `equal()`, `compare()` and `invalid_currencies()` used to derive from `json`
+/// on every row; preparation never fails, an unusable form simply stays `None`.
+#[derive(Debug)]
+pub(crate) struct Const {
+    json: Json,
+    // Boxed so `Op` keeps its size and the plain text/regex paths stay unaffected.
+    prepared: Box<Prepared>,
+}
+
+#[derive(Debug)]
+struct Prepared {
+    // With `arbitrary_precision`, `Number::as_i64`/`as_f64` parse the lexeme per call.
+    int: Option<i64>,
+    float: Option<f64>,
+    operand: Option<Operand>,
+    /// The `currency` field of an object tagged `money`.
+    money: Option<Option<String>>,
+}
+
+/// The parts of `exact_value`/`CellValue::from_json` that `compare()` can order
+/// against; every other operand made `compare()` return `None`.
+#[derive(Debug)]
+enum Operand {
+    Money(rust_decimal::Decimal, String),
+    Date(chrono::NaiveDate),
+    DateTime(chrono::NaiveDateTime),
+    Zoned(chrono::DateTime<chrono::FixedOffset>),
+    Number(rust_decimal::Decimal),
+}
+
+impl Const {
+    fn new(json: Json) -> Self {
+        let number = json.as_number();
+        let target = if json.is_object() {
+            exact_value(&json).ok()
+        } else {
+            CellValue::from_json(&json).ok()
+        };
+        let operand = target.and_then(|target| match target {
+            CellValue::Money { amount, currency } => Some(Operand::Money(amount, currency)),
+            CellValue::Date(value) => Some(Operand::Date(value)),
+            CellValue::DateTime(value) => Some(Operand::DateTime(value)),
+            CellValue::ZonedDateTime(value) => Some(Operand::Zoned(value)),
+            other => decimal(&other).map(Operand::Number),
+        });
+        let money = (json.get("type").and_then(Json::as_str) == Some("money")).then(|| {
+            json.get("currency")
+                .and_then(Json::as_str)
+                .map(String::from)
+        });
+        Self {
+            prepared: Box::new(Prepared {
+                int: number.and_then(serde_json::Number::as_i64),
+                float: number.and_then(serde_json::Number::as_f64),
+                operand,
+                money,
+            }),
+            json,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Op {
-    Eq(Json),
-    Ne(Json),
-    In(Vec<Json>),
-    Gt(Json),
-    Gte(Json),
-    Lt(Json),
-    Lte(Json),
+    Eq(Const),
+    Ne(Const),
+    In(Vec<Const>),
+    Gt(Const),
+    Gte(Const),
+    Lt(Const),
+    Lte(Const),
     Contains(String),
     StartsWith(String),
     EndsWith(String),
@@ -326,9 +389,9 @@ fn keys_exact(json: &serde_json::Map<String, Json>, expected: &[&str]) -> bool {
     json.len() == expected.len() && expected.iter().all(|key| json.contains_key(*key))
 }
 
-fn numeric(json: &Json, op: &str) -> Result<Json, String> {
+fn numeric(json: &Json, op: &str) -> Result<Const, String> {
     if json.is_number() || exact_value(json).is_ok() {
-        Ok(json.clone())
+        Ok(Const::new(json.clone()))
     } else {
         Err(format!("'{op}' expects a number or an exact value"))
     }
@@ -362,83 +425,73 @@ pub(crate) fn exact_value(json: &Json) -> Result<CellValue, String> {
                 currency: currency.to_owned(),
             })
         }
-        "date" | "datetime" if keys_exact(obj, &["type", "value"]) => crate::rules::convert(
-            &CellValue::Text(
-                obj["value"]
-                    .as_str()
-                    .ok_or("value must be a string")?
-                    .to_owned(),
-            ),
-            &crate::rules::TypeRule {
-                target: if tag == "date" {
-                    crate::rules::DataType::Date
-                } else {
-                    crate::rules::DataType::Datetime
-                },
-                convert: true,
-                currency: None,
-                locale: None,
-                format: None,
-            },
-            false,
+        "date" | "datetime" if keys_exact(obj, &["type", "value"]) => date_value(
+            obj["value"].as_str().ok_or("value must be a string")?,
+            tag == "date",
         ),
         _ => Err("Invalid exact comparison object".into()),
     }
 }
-fn compare(cell: &CellValue, expected: &Json) -> Option<std::cmp::Ordering> {
+
+fn date_value(value: &str, date: bool) -> Result<CellValue, String> {
+    crate::rules::convert(
+        &CellValue::Text(value.to_owned()),
+        &crate::rules::TypeRule {
+            target: if date {
+                crate::rules::DataType::Date
+            } else {
+                crate::rules::DataType::Datetime
+            },
+            convert: true,
+            currency: None,
+            locale: None,
+            format: None,
+        },
+        false,
+    )
+}
+
+fn decimal(value: &CellValue) -> Option<rust_decimal::Decimal> {
+    match value {
+        CellValue::Integer(n) => Some(rust_decimal::Decimal::from(*n)),
+        CellValue::Float(n) => crate::rules::decimal_text(&n.to_string(), None).ok(),
+        CellValue::Decimal(n) => Some(*n),
+        CellValue::StyledNumber { raw: s, .. } | CellValue::NumberText(s) => {
+            crate::rules::decimal_text(s, None).ok()
+        }
+        _ => None,
+    }
+}
+
+fn compare(cell: &CellValue, expected: &Const) -> Option<std::cmp::Ordering> {
     if let CellValue::IsoDate(raw) = cell {
-        let tag = if raw.contains('T') {
-            "datetime"
-        } else {
-            "date"
-        };
-        let cell = exact_value(&serde_json::json!({"type":tag,"value":raw})).ok()?;
+        let cell = date_value(raw, !raw.contains('T')).ok()?;
         return compare(&cell, expected);
     }
-    match (cell, expected) {
-        (CellValue::Integer(a), Json::Number(b)) => {
-            return if let Some(b) = b.as_i64() {
+    match (cell, &expected.json) {
+        (CellValue::Integer(a), Json::Number(_)) => {
+            return if let Some(b) = expected.prepared.int {
                 Some(a.cmp(&b))
             } else {
-                (*a as f64).partial_cmp(&b.as_f64()?)
+                (*a as f64).partial_cmp(&expected.prepared.float?)
             }
         }
-        (CellValue::Float(a), Json::Number(b)) => return a.partial_cmp(&b.as_f64()?),
+        (CellValue::Float(a), Json::Number(_)) => return a.partial_cmp(&expected.prepared.float?),
         _ => (),
     }
-
-    use rust_decimal::Decimal;
-    let target = if expected.is_object() {
-        exact_value(expected).ok()?
-    } else {
-        CellValue::from_json(expected).ok()?
-    };
-    fn dec(v: &CellValue) -> Option<Decimal> {
-        match v {
-            CellValue::Integer(n) => Some(Decimal::from(*n)),
-            CellValue::Float(n) => crate::rules::decimal_text(&n.to_string(), None).ok(),
-            CellValue::Decimal(n) => Some(*n),
-            CellValue::StyledNumber { raw: s, .. } | CellValue::NumberText(s) => {
-                crate::rules::decimal_text(s, None).ok()
-            }
-            _ => None,
-        }
-    }
-    match (cell, &target) {
+    match (cell, expected.prepared.operand.as_ref()?) {
         (
             CellValue::Money {
                 amount: a,
                 currency: c,
             },
-            CellValue::Money {
-                amount: b,
-                currency: d,
-            },
+            Operand::Money(b, d),
         ) if c == d => Some(a.cmp(b)),
-        (CellValue::Date(a), CellValue::Date(b)) => Some(a.cmp(b)),
-        (CellValue::DateTime(a), CellValue::DateTime(b)) => Some(a.cmp(b)),
-        (CellValue::ZonedDateTime(a), CellValue::ZonedDateTime(b)) => Some(a.cmp(b)),
-        _ => Some(dec(cell)?.cmp(&dec(&target)?)),
+        (CellValue::Date(a), Operand::Date(b)) => Some(a.cmp(b)),
+        (CellValue::DateTime(a), Operand::DateTime(b)) => Some(a.cmp(b)),
+        (CellValue::ZonedDateTime(a), Operand::Zoned(b)) => Some(a.cmp(b)),
+        (_, Operand::Number(b)) => Some(decimal(cell)?.cmp(b)),
+        _ => None,
     }
 }
 
@@ -537,9 +590,9 @@ impl Expr {
             match operation {
                 "eq" | "ne" if scalar(value) => {
                     if operation == "eq" {
-                        Op::Eq(value.clone())
+                        Op::Eq(Const::new(value.clone()))
                     } else {
-                        Op::Ne(value.clone())
+                        Op::Ne(Const::new(value.clone()))
                     }
                 }
                 "eq" | "ne" => return Err(format!("'{operation}' expects a scalar")),
@@ -548,7 +601,7 @@ impl Expr {
                     if values.is_empty() || values.iter().any(|v| !scalar(v)) {
                         return Err("'in' expects a nonempty list of scalars".into());
                     }
-                    Op::In(values.clone())
+                    Op::In(values.iter().cloned().map(Const::new).collect())
                 }
                 "is_type" | "not_type" => {
                     let target =
@@ -583,35 +636,50 @@ impl Expr {
         Ok(Self::Test { column, op })
     }
 
+    /// Visits every test regardless of `matches()` short-circuiting.
+    // Kept out of line like the former recursive function: inlining this wrapper
+    // into `Sink::on_row` measurably slowed plain filters without type rules.
+    #[inline(never)]
     pub fn invalid_currencies(&self, row: &[CellValue]) -> Vec<crate::value::Reason> {
+        let mut reasons = Vec::new();
+        self.collect_invalid_currencies(row, &mut reasons);
+        reasons
+    }
+
+    fn collect_invalid_currencies(
+        &self,
+        row: &[CellValue],
+        reasons: &mut Vec<crate::value::Reason>,
+    ) {
         use crate::value::{Reason, ReasonCode};
         match self {
-            Self::All(items) | Self::Any(items) => items
-                .iter()
-                .flat_map(|c| c.invalid_currencies(row))
-                .collect(),
-            Self::Not(child) => child.invalid_currencies(row),
+            Self::All(items) | Self::Any(items) => {
+                for item in items {
+                    item.collect_invalid_currencies(row, reasons);
+                }
+            }
+            Self::Not(child) => child.collect_invalid_currencies(row, reasons),
             Self::Test { column, op } => {
                 let Some(CellValue::Money { currency, .. }) = row.get(*column) else {
-                    return vec![];
+                    return;
                 };
-                let values: Vec<&Json> = match op {
+                let values: &[Const] = match op {
                     Op::Eq(v) | Op::Ne(v) | Op::Gt(v) | Op::Gte(v) | Op::Lt(v) | Op::Lte(v) => {
-                        vec![v]
+                        std::slice::from_ref(v)
                     }
-                    Op::In(v) => v.iter().collect(),
-                    _ => vec![],
+                    Op::In(v) => v,
+                    _ => &[],
                 };
                 if values.iter().any(|v| {
-                    v.get("type").and_then(Json::as_str) == Some("money")
-                        && v.get("currency").and_then(Json::as_str) != Some(currency)
+                    v.prepared
+                        .money
+                        .as_ref()
+                        .is_some_and(|code| code.as_deref() != Some(currency))
                 }) {
-                    vec![Reason {
+                    reasons.push(Reason {
                         code: ReasonCode::TypeMismatch,
                         column: None,
-                    }]
-                } else {
-                    vec![]
+                    });
                 }
             }
         }
@@ -737,24 +805,24 @@ fn is_empty(value: &CellValue) -> bool {
     value.empty()
 }
 
-fn equal(cell: &CellValue, expected: &Json) -> bool {
-    match (cell, expected) {
+fn equal(cell: &CellValue, expected: &Const) -> bool {
+    match (cell, &expected.json) {
         (CellValue::Empty, Json::Null) => true,
         (CellValue::IsoDate(text) | CellValue::Text(text), Json::String(expected)) => {
             text == expected
         }
         (CellValue::Bool(value), Json::Bool(expected)) => value == expected,
-        (CellValue::Integer(value), Json::Number(expected)) => {
-            if let Some(integer) = expected.as_i64() {
+        (CellValue::Integer(value), Json::Number(_)) => {
+            if let Some(integer) = expected.prepared.int {
                 *value == integer
             } else {
                 // Floating-point conversion is exact only up to 2^53.
                 value.unsigned_abs() <= 9_007_199_254_740_992
-                    && expected.as_f64().is_some_and(|n| *value as f64 == n)
+                    && expected.prepared.float.is_some_and(|n| *value as f64 == n)
             }
         }
-        (CellValue::Float(value), Json::Number(expected)) => {
-            expected.as_f64().is_some_and(|n| *value == n)
+        (CellValue::Float(value), Json::Number(_)) => {
+            expected.prepared.float.is_some_and(|n| *value == n)
         }
         (
             CellValue::Decimal(_)
