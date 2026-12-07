@@ -18,6 +18,10 @@
   EOF and yields its final record, including one without a trailing newline,
   instead of failing with `CSV scan byte limit exceeded`. Exceeding the limit
   still fails.
+- Streaming XLSX/XLSM XML whose size ends exactly at its byte budget (shared
+  strings, preview and inspection prefixes) now reaches EOF instead of failing,
+  and text tokens of exactly 4 MiB are accepted like tags. Exceeding either
+  budget still fails; budget errors name the exceeded limit instead of `byte 0`.
 
 ### Changed
 
