@@ -39,13 +39,15 @@ impl CsvReader {
         let mut field = Vec::new();
         let mut record_bytes = 0_usize;
         loop {
-            if self.bytes_left == 0 {
-                return Err("CSV scan byte limit exceeded".into());
-            }
             let input = self
                 .input
                 .fill_buf()
                 .map_err(|e| format!("Corrupt CSV record: {e}"))?;
+            // Only further decoded data exceeds an exhausted budget; at EOF
+            // csv-core still needs the empty input to finish the last record.
+            if self.bytes_left == 0 && !input.is_empty() {
+                return Err("CSV scan byte limit exceeded".into());
+            }
             let count = input.len().min(self.bytes_left as usize);
             let (result, read, written) = self
                 .parser

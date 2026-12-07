@@ -14,6 +14,10 @@
   the table beyond its entry limit.
 - Bound streaming XML tokens, shared-string counts, ZIP metadata and CSV field/record
   buffers before large allocations, including skipped preview input.
+- CSV input whose decoded size ends exactly at the scan byte limit now reaches
+  EOF and yields its final record, including one without a trailing newline,
+  instead of failing with `CSV scan byte limit exceeded`. Exceeding the limit
+  still fails.
 
 ### Changed
 
