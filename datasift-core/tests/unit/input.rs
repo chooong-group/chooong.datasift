@@ -283,27 +283,34 @@ fn csv_reader_preserves_field_semantics_across_edge_cases() {
     }
 }
 
+/// Documented bounded read-ahead (8 KiB transcoding buffer) with generous slack, so
+/// the test does not depend on exact buffer sizes.
+const MAX_WITHHELD_VALID_BYTES: usize = 64 * 1024;
+
 #[test]
 fn csv_reader_rejects_invalid_encodings_before_yielding_the_invalid_record() {
-    let cases: Vec<(Vec<u8>, &str, usize)> = vec![
-        (b"a,b\n\xff,c\n".to_vec(), "{}", 1),
+    let streamed_records = 64 * 1024;
+    let cases: Vec<(Vec<u8>, &str, usize, usize)> = vec![
+        (b"a,b\n\xff,c\n".to_vec(), "{}", 1, 0),
         (
-            [&b"a,b\n".repeat(5000)[..], b"\xff,c\n"].concat(),
+            [&b"a,b\n".repeat(streamed_records)[..], b"\xff,c\n"].concat(),
             "{}",
-            5000,
+            streamed_records,
+            streamed_records - MAX_WITHHELD_VALID_BYTES / b"a,b\n".len(),
         ),
         (
             [&[0xff, 0xfe][..], &utf16("a,b\n", u16::to_le_bytes), b"A"].concat(),
             r#"{"encoding":"utf-16le"}"#,
             1,
+            0,
         ),
     ];
-    for (bytes, config, valid_records) in cases {
+    for (bytes, config, valid_records, min_records) in cases {
         let (records, error) = read_csv(&bytes, config, u64::MAX).unwrap_err();
         assert_eq!(error, "Corrupt CSV record: Invalid CSV encoding");
-        // Records decoded before the malformed bytes may be yielded, but never the invalid one.
+        // Valid records are streamed before a late encoding error, but the invalid one never is.
         assert!(
-            records.len() <= valid_records,
+            (min_records..=valid_records).contains(&records.len()),
             "{config}: {}",
             records.len()
         );
