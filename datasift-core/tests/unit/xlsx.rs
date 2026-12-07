@@ -77,29 +77,30 @@ fn xml_rejects_unknown_references_and_non_utf8_declarations() {
     assert!(validate_declaration(&declaration).is_err());
 }
 
+struct DistantWindow;
+impl WorksheetVisitor for DistantWindow {
+    fn begin_row(&mut self, _row: u32) -> Result<bool, String> {
+        Ok(true)
+    }
+    fn cell(
+        &mut self,
+        _row: u32,
+        _col: usize,
+        _cell: RawCell<'_>,
+        _strings: &[String],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn end_row(&mut self, _row: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[test]
 fn worksheet_byte_budget_applies_before_a_distant_window() {
-    struct DistantWindow;
-    impl WorksheetVisitor for DistantWindow {
-        fn begin_row(&mut self, _row: u32) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn cell(
-            &mut self,
-            _row: u32,
-            _col: usize,
-            _cell: RawCell<'_>,
-            _strings: &[String],
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn end_row(&mut self, _row: u32) -> Result<(), String> {
-            Ok(())
-        }
-        fn finish(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-    }
     let directory = crate::test_support::TestDir::new();
     let path = directory.join("budget.xlsx");
     let document = format!("<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{}</t></is></c></row></sheetData></worksheet>", "x".repeat(4096));
@@ -114,6 +115,43 @@ fn worksheet_byte_budget_applies_before_a_distant_window() {
     )
     .unwrap_err();
     assert!(error.contains("limit"), "{error}");
+}
+
+#[test]
+fn workbook_xml_accepts_exact_token_and_scan_budgets() {
+    const TOKEN: usize = 4 * 1024 * 1024;
+    let worksheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row></sheetData></worksheet>";
+    let directory = crate::test_support::TestDir::new();
+    for (whitespace, accepted) in [(TOKEN, true), (TOKEN + 1, false)] {
+        // A whitespace text token between shared-string elements is not cell text.
+        let shared = format!("<sst>{}<si><t>x</t></si></sst>", " ".repeat(whitespace));
+        let path = directory.join(&format!("token-{whitespace}.xlsm"));
+        crate::test_support::write_workbook(&path, worksheet, &shared);
+        let mut archive = open_archive(&path).unwrap();
+        let result = load_shared_strings(&mut archive, None);
+        if accepted {
+            assert_eq!(result.unwrap(), ["x"]);
+        } else {
+            assert!(result.unwrap_err().contains("exceeds 4194304 bytes"));
+        }
+    }
+
+    let path = directory.join("scan.xlsx");
+    crate::test_support::write_workbook(&path, worksheet, "<sst/>");
+    let mut archive = open_archive(&path).unwrap();
+    let exact = worksheet.len() as u64;
+    let scan = |archive: &mut ZipArchive<File>, limit| {
+        scan_worksheet(
+            archive,
+            "xl/worksheets/offset.xml",
+            &[],
+            &mut DistantWindow,
+            limit,
+        )
+    };
+    assert_eq!(scan(&mut archive, exact).unwrap(), exact);
+    let error = scan(&mut archive, exact - 1).unwrap_err();
+    assert!(error.contains("scan byte limit"), "{error}");
 }
 
 #[test]

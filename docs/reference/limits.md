@@ -22,7 +22,7 @@ texts and preserve physical gaps; see [raw preview](../guides/raw-preview.md).
 | Shared-strings XML | 512 MiB |
 | Workbook metadata XML part | 16 MiB |
 | Cell text | 2 MiB |
-| Streaming XML token | 4 MiB, enforced before token buffering |
+| Streaming XML token | 4 MiB inclusive, enforced before token buffering with one byte of lookahead |
 | CSV record / Excel row cell text | 16 MiB |
 | Shared-string entries | 1048576 |
 | ZIP metadata footer search / ZIP64 extensible data | Confined to the last 16 MiB before library allocation |
