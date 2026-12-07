@@ -352,3 +352,153 @@ fn csv_reader_enforces_size_limits_and_reports_error_positions() {
         ))
     );
 }
+
+const LIMIT_ERROR: &str = "CSV scan byte limit exceeded";
+const ENCODING_ERROR: &str = "Corrupt CSV record: Invalid CSV encoding";
+
+fn limit_error(records: &[&[&str]]) -> CsvOutcome {
+    Err((csv_records(records), LIMIT_ERROR.into()))
+}
+
+#[test]
+fn csv_reader_accepts_input_ending_exactly_at_the_byte_limit() {
+    let utf16le = r#"{"encoding":"utf-16le"}"#;
+    let cases: Vec<(Vec<u8>, &str, u64, CsvOutcome)> = vec![
+        (b"a,b\n".to_vec(), "{}", 4, Ok(csv_records(&[&["a", "b"]]))),
+        (b"a,b".to_vec(), "{}", 3, Ok(csv_records(&[&["a", "b"]]))),
+        (b"a,b\n".to_vec(), "{}", 5, Ok(csv_records(&[&["a", "b"]]))),
+        (b"a,b\n".to_vec(), "{}", 3, limit_error(&[])),
+        (b"a,b".to_vec(), "{}", 2, limit_error(&[])),
+        (b"".to_vec(), "{}", 0, Ok(Vec::new())),
+        (b"a".to_vec(), "{}", 0, limit_error(&[])),
+        (
+            b"a,\"b,c\"".to_vec(),
+            "{}",
+            7,
+            Ok(csv_records(&[&["a", "b,c"]])),
+        ),
+        (
+            b"a,\"x\ny\"\n".to_vec(),
+            "{}",
+            8,
+            Ok(csv_records(&[&["a", "x\ny"]])),
+        ),
+        (
+            b"a,\"x\ny\"".to_vec(),
+            "{}",
+            7,
+            Ok(csv_records(&[&["a", "x\ny"]])),
+        ),
+        (
+            b"a,b\nc,d\ne,f".to_vec(),
+            "{}",
+            11,
+            Ok(csv_records(&[&["a", "b"], &["c", "d"], &["e", "f"]])),
+        ),
+        (
+            b"a,b\nc,d\ne,f\n".to_vec(),
+            "{}",
+            12,
+            Ok(csv_records(&[&["a", "b"], &["c", "d"], &["e", "f"]])),
+        ),
+        (
+            b"a,b\nc,d\ne,f".to_vec(),
+            "{}",
+            9,
+            limit_error(&[&["a", "b"], &["c", "d"]]),
+        ),
+        (
+            b"a,b\nc,d\ne,f\n".to_vec(),
+            "{}",
+            11,
+            limit_error(&[&["a", "b"], &["c", "d"]]),
+        ),
+        // The limit counts decoded bytes: BOMs are removed, UTF-16 is counted as UTF-8.
+        (
+            b"\xef\xbb\xbfa,b\n".to_vec(),
+            "{}",
+            4,
+            Ok(csv_records(&[&["a", "b"]])),
+        ),
+        (b"\xef\xbb\xbf".to_vec(), "{}", 0, Ok(Vec::new())),
+        (b"\xef\xbb\xbfa,b\n".to_vec(), "{}", 3, limit_error(&[])),
+        (
+            [&[0xff, 0xfe][..], &utf16("Ä,b", u16::to_le_bytes)].concat(),
+            utf16le,
+            4,
+            Ok(csv_records(&[&["Ä", "b"]])),
+        ),
+        (
+            [&[0xff, 0xfe][..], &utf16("Ä,b", u16::to_le_bytes)].concat(),
+            utf16le,
+            3,
+            limit_error(&[]),
+        ),
+        (
+            utf16("x,\"y\nz\"\n", u16::to_be_bytes),
+            r#"{"encoding":"utf-16be"}"#,
+            8,
+            Ok(csv_records(&[&["x", "y\nz"]])),
+        ),
+    ];
+    for (bytes, config, limit, expected) in cases {
+        assert_eq!(
+            read_csv(&bytes, config, limit),
+            expected,
+            "{config} {bytes:?} limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn csv_reader_reports_trailing_invalid_encoding_instead_of_eof_at_the_byte_limit() {
+    for (bytes, config, limit) in [
+        (b"a,b\n\xc3".to_vec(), "{}", 4),
+        (b"a,b\n\xc3".to_vec(), "{}", 5),
+        (
+            [&[0xff, 0xfe][..], &utf16("a,b\n", u16::to_le_bytes), b"A"].concat(),
+            r#"{"encoding":"utf-16le"}"#,
+            4,
+        ),
+        (
+            [&utf16("a,b\n", u16::to_be_bytes)[..], &[0xd8, 0x00]].concat(),
+            r#"{"encoding":"utf-16be"}"#,
+            4,
+        ),
+    ] {
+        assert_eq!(
+            read_csv(&bytes, config, limit),
+            Err((csv_records(&[&["a", "b"]]), ENCODING_ERROR.into())),
+            "{config} {bytes:?} limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn csv_reader_byte_limit_is_exact_across_internal_buffer_boundaries() {
+    // Lengths straddle multiples of the documented 8 KiB buffers without
+    // depending on the exact read-ahead of any layer.
+    let record = "abcdef,g";
+    for length in [8191, 8192, 8193, 16_383, 16_384, 16_385, 65_537] {
+        let text: String = format!("{record}\n")
+            .repeat(length / (record.len() + 1) + 1)
+            .chars()
+            .take(length)
+            .collect();
+        let lines: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+        let expected: CsvRecords = lines
+            .iter()
+            .map(|line| line.split(',').map(str::to_string).collect())
+            .collect();
+        let limit = length as u64;
+        assert_eq!(
+            read_csv(text.as_bytes(), "{}", limit),
+            Ok(expected.clone()),
+            "length {length}"
+        );
+        // One byte too few must never yield a truncated final record.
+        let (records, error) = read_csv(text.as_bytes(), "{}", limit - 1).unwrap_err();
+        assert_eq!(error, LIMIT_ERROR, "length {length}");
+        assert_eq!(records, expected[..expected.len() - 1], "length {length}");
+    }
+}
