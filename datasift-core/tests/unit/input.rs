@@ -1,5 +1,6 @@
 use super::{expand, scan};
-use crate::filter::Config;
+use crate::csv_input::CsvReader;
+use crate::filter::{Config, CsvConfig};
 use crate::test_support::TestDir;
 use crate::value::Record;
 use crate::Message;
@@ -185,4 +186,162 @@ fn cancelled_scan_does_not_open_inputs_or_emit_records() {
     drop(sender);
     let messages = receiver.into_iter().collect::<Vec<_>>();
     assert!(matches!(messages.as_slice(), [Message::Ready(_)]));
+}
+
+type CsvRecords = Vec<Vec<String>>;
+type CsvOutcome = Result<CsvRecords, (CsvRecords, String)>;
+
+/// Reads to the end or the first error; an error keeps the records yielded before it.
+fn read_csv(bytes: &[u8], config: &str, byte_limit: u64) -> CsvOutcome {
+    let directory = TestDir::new();
+    let path = directory.join("input.csv");
+    fs::write(&path, bytes).unwrap();
+    let config: CsvConfig = serde_json::from_str(config).unwrap();
+    let mut reader = CsvReader::open(&path, &config, byte_limit).unwrap();
+    let mut records = Vec::new();
+    loop {
+        match reader.next_record() {
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => return Ok(records),
+            Err(error) => return Err((records, error)),
+        }
+    }
+}
+
+fn csv_records(records: &[&[&str]]) -> CsvRecords {
+    records
+        .iter()
+        .map(|record| record.iter().map(|field| field.to_string()).collect())
+        .collect()
+}
+
+fn utf16(text: &str, to_bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    text.encode_utf16().flat_map(to_bytes).collect()
+}
+
+#[test]
+fn csv_reader_preserves_field_semantics_across_edge_cases() {
+    let long = "q".repeat(20_000);
+    let quoted_long = format!("a,\"{long}\"\"\n{long}\"\nz,\n");
+    let quoted_value = format!("{long}\"\n{long}");
+    let cases: Vec<(Vec<u8>, &str, CsvRecords)> = vec![
+        (b"".to_vec(), "{}", csv_records(&[])),
+        (b"A,B\n".to_vec(), "{}", csv_records(&[&["A", "B"]])),
+        (
+            b"A\n1\n\n2".to_vec(),
+            "{}",
+            csv_records(&[&["A"], &["1"], &["2"]]),
+        ),
+        (b",,\n".to_vec(), "{}", csv_records(&[&["", "", ""]])),
+        (
+            b"a,b\r\nc,d\re,f\n".to_vec(),
+            "{}",
+            csv_records(&[&["a", "b"], &["c", "d"], &["e", "f"]]),
+        ),
+        (
+            b"x;\"a;\"\"b\"\"\r\nc\"\n".to_vec(),
+            r#"{"delimiter":";"}"#,
+            csv_records(&[&["x", "a;\"b\"\r\nc"]]),
+        ),
+        (
+            quoted_long.into_bytes(),
+            "{}",
+            csv_records(&[&["a", &quoted_value], &["z", ""]]),
+        ),
+        (
+            [&b"\xef\xbb\xbf"[..], "Zoë,日本\n".as_bytes()].concat(),
+            "{}",
+            csv_records(&[&["Zoë", "日本"]]),
+        ),
+        (
+            b"Caf\xe9,\x80\n".to_vec(),
+            r#"{"encoding":"windows-1252"}"#,
+            csv_records(&[&["Café", "€"]]),
+        ),
+        (
+            [&[0xff, 0xfe][..], &utf16("Ä,b\n", u16::to_le_bytes)].concat(),
+            r#"{"encoding":"utf-16le"}"#,
+            csv_records(&[&["Ä", "b"]]),
+        ),
+        (
+            utf16("x,\"y\nz\"\n", u16::to_be_bytes),
+            r#"{"encoding":"utf-16be"}"#,
+            csv_records(&[&["x", "y\nz"]]),
+        ),
+        (
+            b"a,\"open\n".to_vec(),
+            "{}",
+            csv_records(&[&["a", "open\n"]]),
+        ),
+    ];
+    for (bytes, config, expected) in cases {
+        assert_eq!(
+            read_csv(&bytes, config, u64::MAX),
+            Ok(expected),
+            "{config} {bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn csv_reader_rejects_invalid_encodings_before_yielding_the_invalid_record() {
+    let cases: Vec<(Vec<u8>, &str, usize)> = vec![
+        (b"a,b\n\xff,c\n".to_vec(), "{}", 1),
+        (
+            [&b"a,b\n".repeat(5000)[..], b"\xff,c\n"].concat(),
+            "{}",
+            5000,
+        ),
+        (
+            [&[0xff, 0xfe][..], &utf16("a,b\n", u16::to_le_bytes), b"A"].concat(),
+            r#"{"encoding":"utf-16le"}"#,
+            1,
+        ),
+    ];
+    for (bytes, config, valid_records) in cases {
+        let (records, error) = read_csv(&bytes, config, u64::MAX).unwrap_err();
+        assert_eq!(error, "Corrupt CSV record: Invalid CSV encoding");
+        // Records decoded before the malformed bytes may be yielded, but never the invalid one.
+        assert!(
+            records.len() <= valid_records,
+            "{config}: {}",
+            records.len()
+        );
+        assert!(records.iter().all(|record| record == &["a", "b"]));
+    }
+}
+
+#[test]
+fn csv_reader_enforces_size_limits_and_reports_error_positions() {
+    let at_limit = format!("{}\n", ",".repeat(16_383));
+    assert_eq!(
+        read_csv(at_limit.as_bytes(), "{}", u64::MAX),
+        Ok(vec![vec![String::new(); 16_384]])
+    );
+    let over = format!("a\n{}\n", ",".repeat(16_384));
+    assert_eq!(
+        read_csv(over.as_bytes(), "{}", u64::MAX),
+        Err((csv_records(&[&["a"]]), "CSV exceeds 16384 columns".into()))
+    );
+    let cell = "c".repeat(2 * 1024 * 1024);
+    assert_eq!(
+        read_csv(format!("{cell}\n").as_bytes(), "{}", u64::MAX),
+        Ok(vec![vec![cell.clone()]])
+    );
+    assert_eq!(
+        read_csv(format!("a\n{cell}c\n").as_bytes(), "{}", u64::MAX),
+        Err((csv_records(&[&["a"]]), "CSV cell exceeds 2 MiB".into()))
+    );
+    let record = format!("{}\n", vec!["r".repeat(1024 * 1024); 17].join(","));
+    assert_eq!(
+        read_csv(record.as_bytes(), "{}", u64::MAX),
+        Err((Vec::new(), "CSV record exceeds 16 MiB".into()))
+    );
+    assert_eq!(
+        read_csv(b"a,b\nc,d\n", "{}", 6),
+        Err((
+            csv_records(&[&["a", "b"]]),
+            "CSV scan byte limit exceeded".into()
+        ))
+    );
 }
