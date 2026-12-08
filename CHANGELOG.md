@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- Preserve non-anchor text columns in later automatically discovered XLSX/XLSM
+  tables, including shifted headers and headers beside active table data. Keep
+  ordinary data decoding selective and ignore corrupt unbound shared-string indices.
 - Allow formula-text-only previews to ignore malformed cached values while retaining
   stored cell kinds and parser limits. Reject excess shared strings before growing
   the table beyond its entry limit.
