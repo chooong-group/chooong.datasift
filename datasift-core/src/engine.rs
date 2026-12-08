@@ -423,6 +423,32 @@ impl<'a> Sink<'a> {
     pub(crate) fn needs_exact_numbers(&self) -> bool {
         !self.config.rules.types.is_empty() || self.tables.iter().any(|t| !t.rules.types.is_empty())
     }
+    pub(crate) fn expands_named_headers(&self) -> bool {
+        let rules = &self.config.rules;
+        self.config.source.is_none()
+            && self.config.sources.is_none()
+            && !self.config.required_columns.is_empty()
+            && (rules.select.is_some()
+                || !rules.types.is_empty()
+                || !rules.required.is_empty()
+                || !rules.defaults.is_empty()
+                || !rules.header.anchors.is_empty())
+    }
+    fn named_header_candidate(&self, row: &[CellValue]) -> bool {
+        let normalized: Vec<_> = row
+            .iter()
+            .map(|cell| match cell {
+                CellValue::Text(label) => {
+                    CellValue::Text(self.config.rules.header.normalize(label))
+                }
+                _ => cell.clone(),
+            })
+            .collect();
+        // Preserve labels for malformed indexed schemas too: discover() isolates
+        // their invalid regions without hiding complete independent neighbors.
+        tables_from_row(&normalized, &self.config.required_columns)
+            .map_or(true, |groups| !groups.is_empty())
+    }
     fn discover(&mut self, number: u64, row: &[CellValue]) -> Result<(), String> {
         let h = &self.config.rules.header;
         if !self.config.required_columns.is_empty() && !self.tables.is_empty() && !row.iter().any(|v|matches!(v,CellValue::Text(s) if self.config.header_labels.contains(s) || ((h.trim||h.lowercase||h.unicode.is_some()||h.collapse_whitespace||!h.aliases.is_empty()) && self.config.header_labels.contains(&h.normalize(s))))){return Ok(());}
@@ -554,13 +580,7 @@ impl<'a> Sink<'a> {
                 }
             }
             // Full projection with an anchored schema includes contiguous neighboring labels.
-            if (self.config.rules.select.is_some()
-                || !self.config.rules.types.is_empty()
-                || !self.config.rules.required.is_empty()
-                || !self.config.rules.defaults.is_empty()
-                || !self.config.rules.header.anchors.is_empty())
-                && !required.is_empty()
-            {
+            if self.expands_named_headers() {
                 let mut first = names.iter().map(|(_, i)| *i).min().unwrap_or(0);
                 while first > 0
                     && matches!(&normalized[first-1],CellValue::Text(s) if !s.trim().is_empty() && !required.contains(s))
@@ -598,7 +618,15 @@ impl<'a> Sink<'a> {
         }
         Ok(())
     }
-    pub fn on_row(&mut self, number: u64, mut row: Vec<CellValue>) -> Result<(), String> {
+    pub fn on_row(&mut self, number: u64, row: Vec<CellValue>) -> Result<(), String> {
+        self.on_row_with_header_labels(number, row, &[])
+    }
+    pub(crate) fn on_row_with_header_labels(
+        &mut self,
+        number: u64,
+        mut row: Vec<CellValue>,
+        labels: &[(usize, &str)],
+    ) -> Result<(), String> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -625,6 +653,18 @@ impl<'a> Sink<'a> {
                         }
                     }
                 }
+            }
+        }
+        let promote_labels = !labels.is_empty() && self.named_header_candidate(&header_row);
+        if promote_labels {
+            // Resolve extra labels only after the selected cells establish a
+            // complete header. Ordinary data rows stay selectively decoded.
+            let header_row = header_row.to_mut();
+            for &(col, label) in labels {
+                if header_row.len() <= col {
+                    header_row.resize(col + 1, CellValue::Empty);
+                }
+                header_row[col] = CellValue::Text(label.to_owned());
             }
         }
         let mut prepared = Vec::new();
@@ -695,6 +735,15 @@ impl<'a> Sink<'a> {
                 self.discovery_events(events)?;
             } else {
                 self.discover(number, &header_row)?;
+            }
+        }
+        if promote_labels {
+            // RowPolicy may explicitly include structural rows. Keep their raw
+            // labels too, without copying merge-filled values into data/rejects.
+            let header_row = header_row.into_owned();
+            row.resize(row.len().max(header_row.len()), CellValue::Empty);
+            for &(col, _) in labels {
+                row[col] = header_row[col].clone();
             }
         }
         self.reject_blocked(number, &row)?;

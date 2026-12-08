@@ -468,9 +468,40 @@ pub(crate) trait WorksheetVisitor {
     fn finish(&mut self) -> Result<(), String>;
 }
 
+enum HeaderText {
+    Text(String),
+    Shared(usize),
+}
+impl HeaderText {
+    fn from_cell(cell: &RawCell<'_>, strings: &[String]) -> Option<Self> {
+        match cell.kind {
+            "s" => cell
+                .value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| strings.get(index).is_some_and(|s| !s.is_empty()))
+                .map(Self::Shared),
+            "inlineStr" if !cell.inline.is_empty() => Some(Self::Text(cell.inline.to_owned())),
+            "str" | "e" if !cell.value.is_empty() => Some(Self::Text(cell.value.to_owned())),
+            _ => None,
+        }
+    }
+    fn label<'a>(&'a self, strings: &'a [String]) -> &'a str {
+        match self {
+            Self::Text(text) => text,
+            Self::Shared(index) => &strings[*index],
+        }
+    }
+}
 struct ScanVisitor<'a, 'b> {
     sink: &'a mut Sink<'b>,
     row: Vec<CellValue>,
+    // At most one physical row: inline text has the parser's row byte bound;
+    // shared labels retain indices, never copies of unbound shared-string data.
+    header_labels: Vec<(usize, HeaderText)>,
+    strings: &'a [String],
+    capture_headers: bool,
 }
 impl WorksheetVisitor for ScanVisitor<'_, '_> {
     fn cancelled(&self) -> bool {
@@ -478,6 +509,7 @@ impl WorksheetVisitor for ScanVisitor<'_, '_> {
     }
     fn begin_row(&mut self, _row: u32) -> Result<bool, String> {
         self.row.clear();
+        self.header_labels.clear();
         Ok(true)
     }
     fn cell(
@@ -493,14 +525,28 @@ impl WorksheetVisitor for ScanVisitor<'_, '_> {
             }
             return Ok(());
         }
-        if let Some(value) = self.sink.read_cell(row, col, cell, strings)? {
+        if let Some(value) = self.sink.read_cell(row, col, &cell, strings)? {
             put_cell(&mut self.row, col, value)?;
+        } else if self.capture_headers {
+            if let Some(label) = HeaderText::from_cell(&cell, strings) {
+                self.header_labels.push((col, label));
+            }
         }
         Ok(())
     }
     fn end_row(&mut self, row: u32) -> Result<(), String> {
-        self.sink
-            .on_row(u64::from(row), std::mem::take(&mut self.row))
+        let labels: Vec<_> = self
+            .header_labels
+            .iter()
+            .map(|(col, text)| (*col, text.label(self.strings)))
+            .collect();
+        let result = self.sink.on_row_with_header_labels(
+            u64::from(row),
+            std::mem::take(&mut self.row),
+            &labels,
+        );
+        self.header_labels.clear();
+        result
     }
     fn finish(&mut self) -> Result<(), String> {
         self.sink.finish()?;
@@ -603,7 +649,7 @@ impl Sink<'_> {
         &self,
         row: u32,
         col: usize,
-        cell: crate::xlsx::RawCell<'_>,
+        cell: &crate::xlsx::RawCell<'_>,
         strings: &[String],
     ) -> Result<Option<CellValue>, String> {
         let crate::xlsx::RawCell {
@@ -612,7 +658,7 @@ impl Sink<'_> {
             inline,
             style,
             ..
-        } = cell;
+        } = *cell;
         if self.selects_cell(u64::from(row), col) {
             if matches!(kind, "n" | "")
                 && !value.trim().is_empty()
@@ -858,6 +904,7 @@ pub fn scan(
         };
         sink.merges = merges;
         sink.styles = styles.clone();
+        let capture_headers = sink.expands_named_headers();
         scan_worksheet(
             &mut archive,
             &worksheet,
@@ -865,6 +912,9 @@ pub fn scan(
             &mut ScanVisitor {
                 sink: &mut sink,
                 row: Vec::new(),
+                header_labels: Vec::new(),
+                strings: &shared,
+                capture_headers,
             },
             u64::MAX,
         )?;
