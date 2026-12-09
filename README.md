@@ -61,7 +61,7 @@ Pydantic is the only direct Python runtime dependency; no external service is ne
 - Resolve duplicate column names with deterministic suffixes.
 - Locate tables using header anchors independently of filter conditions.
 - Define explicit table sources with column mappings, row ranges and excluded rows.
-- Apply independent rules to different table sources.
+- Apply independent rules to different table sources, including merged header filling.
 - Detect ambiguous layouts instead of silently guessing table boundaries.
 
 Named-column Discovery uses anchors or filter column names, including for text-only data.

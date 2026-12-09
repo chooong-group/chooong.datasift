@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- Apply merged header filling independently to each XLSX/XLSM source. Sources
+  with their own rules use their own header setting. Other sources inherit the
+  shared setting.
 - Join the initial multiline named header before normalization and alias lookup.
   Preserve complete original labels and their column positions in scan explanations.
 
