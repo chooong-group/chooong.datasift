@@ -1,10 +1,11 @@
 //! One row pipeline shared by CSV and OOXML adapters.
 use crate::filter::{tables_from_row, Config, Expr, HeaderLookup, TableSource};
-use crate::rules::{convert, is_type, RowClass, Rules, Selection};
+use crate::rules::{convert, is_type, HeaderConfig, RowClass, Rules, Selection};
 use crate::value::{CellValue, Reason, ReasonCode, Record, RecordKind};
 use crate::Message;
 use serde::Serialize;
 use serde_json::{json, Value as Json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -435,15 +436,7 @@ impl<'a> Sink<'a> {
                 || !rules.header.anchors.is_empty())
     }
     fn named_header_candidate(&self, row: &[CellValue]) -> bool {
-        let normalized: Vec<_> = row
-            .iter()
-            .map(|cell| match cell {
-                CellValue::Text(label) => {
-                    CellValue::Text(self.config.rules.header.normalize(label))
-                }
-                _ => cell.clone(),
-            })
-            .collect();
+        let normalized = normalize_header_row(row, &self.config.rules.header);
         // Preserve labels for malformed indexed schemas too: discover() isolates
         // their invalid regions without hiding complete independent neighbors.
         tables_from_row(&normalized, &self.config.required_columns)
@@ -452,35 +445,39 @@ impl<'a> Sink<'a> {
     fn discover(&mut self, number: u64, row: &[CellValue]) -> Result<(), String> {
         let h = &self.config.rules.header;
         if !self.config.required_columns.is_empty() && !self.tables.is_empty() && !row.iter().any(|v|matches!(v,CellValue::Text(s) if self.config.header_labels.contains(s) || ((h.trim||h.lowercase||h.unicode.is_some()||h.collapse_whitespace||!h.aliases.is_empty()) && self.config.header_labels.contains(&h.normalize(s))))){return Ok(());}
-        let mut normalized: Vec<_> = row
-            .iter()
-            .map(|v| match v {
-                CellValue::Text(s) => CellValue::Text(h.normalize(s)),
-                _ => v.clone(),
-            })
-            .collect();
-        if h.rows > 1 && self.tables.is_empty() {
-            self.header_buffer.push(normalized);
+        let row = if h.rows > 1 && self.tables.is_empty() {
+            self.header_buffer.push(row.to_vec());
             if self.header_buffer.len() < h.rows {
                 return Ok(());
             }
             let width = self.header_buffer.iter().map(Vec::len).max().unwrap_or(0);
-            normalized = (0..width)
+            let joined = (0..width)
                 .map(|i| {
-                    CellValue::Text(
-                        self.header_buffer
-                            .iter()
-                            .filter_map(|r| match r.get(i) {
-                                Some(CellValue::Text(s)) if !s.is_empty() => Some(s.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    )
+                    let label = self
+                        .header_buffer
+                        .iter()
+                        .filter_map(|r| match r.get(i) {
+                            Some(CellValue::Text(s)) if !s.is_empty() => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if label.is_empty() {
+                        CellValue::Empty
+                    } else {
+                        CellValue::Text(label)
+                    }
                 })
-                .collect();
+                .collect::<Vec<_>>();
             self.header_buffer.remove(0);
-        }
+            Cow::Owned(joined)
+        } else {
+            Cow::Borrowed(row)
+        };
+        // Apply aliases to the complete label. Keep its original spelling and
+        // physical position separate from the canonical name used for binding.
+        let canonical = normalize_header_row(&row, h);
+        let mut normalized = Cow::Borrowed(canonical.as_slice());
         let required = &self.config.required_columns;
         if h.trim
             || h.lowercase
@@ -502,10 +499,9 @@ impl<'a> Sink<'a> {
                 }
                 let mut originals = HashMap::new();
                 let mut collision = false;
-                for cell in &row[start..end] {
-                    if let CellValue::Text(raw) = cell {
-                        let name = h.normalize(raw);
-                        if required.contains(&name)
+                for (raw, name) in row[start..end].iter().zip(&canonical[start..end]) {
+                    if let (CellValue::Text(raw), CellValue::Text(name)) = (raw, name) {
+                        if required.contains(name)
                             && originals
                                 .insert(name, raw)
                                 .is_some_and(|previous| previous != raw)
@@ -516,7 +512,7 @@ impl<'a> Sink<'a> {
                 }
                 if collision {
                     self.quarantine(number, start, end - 1)?;
-                    for cell in &mut normalized[start..end] {
+                    for cell in &mut normalized.to_mut()[start..end] {
                         *cell = CellValue::Empty;
                     }
                 }
@@ -565,10 +561,11 @@ impl<'a> Sink<'a> {
             {
                 let mut originals = HashMap::new();
                 for (_, position) in &names {
-                    if let Some(CellValue::Text(raw)) = row.get(*position) {
-                        let normalized = h.normalize(raw);
+                    if let (CellValue::Text(raw), CellValue::Text(name)) =
+                        (&row[*position], &canonical[*position])
+                    {
                         if originals
-                            .insert(normalized, raw)
+                            .insert(name, raw)
                             .is_some_and(|previous| previous != raw)
                         {
                             let first = names.iter().map(|(_, i)| *i).min().unwrap_or(0);
@@ -594,12 +591,16 @@ impl<'a> Sink<'a> {
                     end += 1;
                 }
                 let mut labels = HashMap::new();
-                let collision = row[first..end].iter().any(|cell| match cell {
-                    CellValue::Text(raw) => labels
-                        .insert(h.normalize(raw), raw)
-                        .is_some_and(|prior| prior != raw),
-                    _ => false,
-                });
+                let collision =
+                    row[first..end]
+                        .iter()
+                        .zip(&canonical[first..end])
+                        .any(|(raw, name)| match (raw, name) {
+                            (CellValue::Text(raw), CellValue::Text(name)) => {
+                                labels.insert(name, raw).is_some_and(|prior| prior != raw)
+                            }
+                            _ => false,
+                        });
                 if collision {
                     self.quarantine(number, first, end - 1)?;
                     continue;
@@ -614,7 +615,7 @@ impl<'a> Sink<'a> {
                 names = all.0.into_iter().map(|(n, i)| (n, i + first)).collect();
                 lookup = names.iter().cloned().collect();
             }
-            self.prepare((names, lookup), number, None, index, row)?;
+            self.prepare((names, lookup), number, None, index, &row)?;
         }
         Ok(())
     }
@@ -1122,6 +1123,15 @@ impl<'a> Sink<'a> {
         }
         Ok(())
     }
+}
+
+fn normalize_header_row(row: &[CellValue], header: &HeaderConfig) -> Vec<CellValue> {
+    row.iter()
+        .map(|cell| match cell {
+            CellValue::Text(label) => CellValue::Text(header.normalize(label)),
+            _ => cell.clone(),
+        })
+        .collect()
 }
 
 fn all_headers(row: &[CellValue]) -> Result<HeaderLookup, String> {
