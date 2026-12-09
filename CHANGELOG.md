@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- Join the initial multiline named header before normalization and alias lookup.
+  Preserve complete original labels and their column positions in scan explanations.
+
 - Preserve non-anchor text columns in later automatically discovered XLSX/XLSM
   tables, including shifted headers and headers beside active table data. Keep
   ordinary data decoding selective and ignore corrupt unbound shared-string indices.
