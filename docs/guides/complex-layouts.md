@@ -279,11 +279,12 @@ assert [dict(row) for row in iter_matching_rows("layout.xlsx", mask)] == [
 ]
 ```
 
-`header.merged_fill=True` fills actual OOXML merged ranges from their top-left
-cell; it does not guess missing labels. This requires a streaming metadata pass
-before reading data. Use `sources` for several windows and a source `sheet`
-restriction where needed. Explicit overlaps emit once per source, in declaration
-order; automatic regions instead remain non-overlapping.
+`header.merged_fill=True` fills headers from the top-left cells of actual OOXML
+merged ranges. Each source uses its own setting when it defines `rules` and
+inherits the shared setting otherwise. The scan shares one streaming merge
+metadata pass per worksheet when filling is enabled. Use `sources` for several
+windows and a source `sheet` restriction where needed. Explicit overlaps emit
+once per source in declaration order. Automatic regions remain non-overlapping.
 
 Comments, totals and separators inside data bounds need explicit
 [row classification](validation.md#row-classification) or predicates. Corrupt

@@ -671,12 +671,18 @@ impl<'a> Sink<'a> {
         let mut prepared = Vec::new();
         let mut invalid = Vec::new();
         for (index, (source, buffer)) in self.pending_sources.iter_mut().enumerate() {
+            let header = &source.rules.as_ref().unwrap_or(&self.config.rules).header;
             let rows = source.header_rows(self.config.rules.header.rows);
             if u64::from(rows.start) <= number && number < u64::from(rows.end) {
-                buffer.push(header_row.to_vec());
+                // Share the filled view, but buffer the original for sources that opt out.
+                let cells = if header.merged_fill {
+                    &*header_row
+                } else {
+                    &row
+                };
+                buffer.push(cells.to_vec());
             }
             if number.checked_add(1) == Some(u64::from(rows.end)) {
-                let header = &source.rules.as_ref().unwrap_or(&self.config.rules).header;
                 let (first, last) = source.column_bounds()?;
                 let width = buffer.iter().map(Vec::len).max().unwrap_or(0).min(last + 1);
                 let mut joined = vec![CellValue::Empty; first.min(width)];
